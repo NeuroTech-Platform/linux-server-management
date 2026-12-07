@@ -135,6 +135,8 @@
         # users_add uses enable_2fa (role var), keep as-is.
         # noqa: var-naming[no-role-prefix]
         enable_2fa: "{{ ENABLE_2FA }}"
+        users_add_password_max_days: "{{ PASSWORD_MAX_DAYS | default(60) }}"
+        users_add_password_inactive_days: "{{ PASSWORD_INACTIVE_DAYS | default(30) }}"
       when: MANAGE_USERS is not defined or MANAGE_USERS | bool
       tags: [users, user-management]
 
@@ -198,6 +200,21 @@
         # === LOGIN AND SESSION MANAGEMENT ===
         logind: "{{ LOGIND_HARDENING }}"                # Configure systemd-logind settings
         session_timeout: "{{ SESSION_TIMEOUT | default(900) }}"  # Session timeout in seconds (15 min default)
+
+        # === PASSWORD AGING ===
+        # Defaults are CIS (60 days max, locked 30 days after expiry). Relax them
+        # per environment with PASSWORD_MAX_DAYS / PASSWORD_INACTIVE_DAYS. useradd
+        # applies these only to new accounts; users_add applies them to existing ones.
+        # The whole dict replaces the role default, so every key is repeated here.
+        login_defs:
+          home_mode: "0700"
+          login_retries: 5
+          login_timeout: 60
+          pass_max_days: "{{ PASSWORD_MAX_DAYS | default(60) }}"  # CIS: 60
+          pass_min_days: 1
+          pass_warn_age: 7
+          usergroups_enabled: true
+        useradd_template: "{{ playbook_dir }}/templates/useradd.j2"  # INACTIVE from PASSWORD_INACTIVE_DAYS (CIS: 30)
 
         # === AUDIT AND LOGGING ===
         auditd_action_mail_acct: "{{ AUDITD_ACTION_MAIL_ACCT }}"  # Email for audit alerts

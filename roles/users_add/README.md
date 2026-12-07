@@ -78,6 +78,8 @@ Default initial password for users when `initialpassword` is not specified per u
 |----------|------|----------|---------|-------------|
 | `users_add_userlist` | List | Yes | `[]` | List of user objects to create |
 | `GENERALINITIALPASSWORD` | String | Yes | None | Default password for new users |
+| `users_add_password_max_days` | Integer | No | `60` | Maximum password age applied to every listed account (`chage --maxdays`); `99999` means never expires |
+| `users_add_password_inactive_days` | Integer | No | `30` | Days after expiry before the account is locked (`chage --inactive`); `-1` means never |
 
 ### User Object Attributes
 

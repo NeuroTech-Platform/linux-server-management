@@ -856,6 +856,7 @@ This section documents where our configuration (this repo's defaults) deviates f
 |---------|-------------|-------------|-----------|-----------------|
 | SSH Login Grace Time | 30s | 60s | User requires additional time to type complex passwords, reducing authentication failures | **Low Risk**: Minimal exposure increase, improves user experience |
 | Session Timeout | 300-600s | 900s (15 min) | User frequently annoyed by re-authentication when switching tasks, reducing productivity | **Low Risk**: Acceptable trade-off for operational efficiency |
+| Password Expiration (`PASSWORD_MAX_DAYS`, `PASSWORD_INACTIVE_DAYS`) | 60 days max, account locked 30 days after expiry | Set in the inventory: never expires (`99999`); if expiry is enabled, locked 180 days after it. The playbook default stays CIS (60 / 30) | SSH login is key-based only; the password is used for `sudo`. Forced rotation locked out users who rarely log in, and applied only to accounts created after the first run (useradd reads `login.defs` at creation only), so users had inconsistent policies | **Low Risk**: Password is never an SSH factor; strength is still enforced by pwquality and lockout by faillock |
 
 
 ### Maintained CIS Compliance
