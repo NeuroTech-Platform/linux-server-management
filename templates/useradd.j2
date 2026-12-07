@@ -1,0 +1,5 @@
+# Managed by Ansible (setup-playbook.yml), overriding the konstruktoid.hardening
+# useradd template so INACTIVE follows PASSWORD_INACTIVE_DAYS.
+
+SHELL=/bin/false
+INACTIVE={{ PASSWORD_INACTIVE_DAYS | default(30) }}

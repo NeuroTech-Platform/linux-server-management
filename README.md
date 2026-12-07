@@ -154,6 +154,12 @@ SSHD_ADMIN_NET:
 # SSHD_MAX_AUTH_TRIES: 3        # CIS compliant (default)
 # SSHD_LOGIN_GRACE_TIME: 60     # Extended for password complexity
 # SESSION_TIMEOUT: 900          # 15 min for operational efficiency
+# PASSWORD_MAX_DAYS: 60         # CIS compliant (default)
+# PASSWORD_INACTIVE_DAYS: 30    # CIS compliant (default)
+
+# Relaxed from CIS (see docs/security.md): set per environment
+PASSWORD_MAX_DAYS: 99999        # Passwords never expire (CIS: 60)
+PASSWORD_INACTIVE_DAYS: 180     # Locked 6 months after expiry (CIS: 30)
 ```
 
 ## Quick Start

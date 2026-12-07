@@ -1,0 +1,6 @@
+---
+# Password aging applied to every account in users_add_userlist, new or existing.
+# 99999 means the password never expires. The inactive period is the number of
+# days after expiry before the account is locked; -1 means never.
+users_add_password_max_days: 60
+users_add_password_inactive_days: 30

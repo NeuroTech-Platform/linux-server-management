@@ -22,6 +22,35 @@
     - Force password change on first login
   no_log: true  # Prevent password hashes from being logged
 
+# useradd copies PASS_MAX_DAYS and INACTIVE from login.defs and /etc/default/useradd
+# only when it creates an account, so accounts created before and after the hardening
+# role ran would otherwise end up with different policies. Set them explicitly.
+- name: Read password aging of all accounts
+  ansible.builtin.getent:
+    database: shadow
+  no_log: true  # The result holds every account's password hash
+
+- name: Apply password aging policy to managed accounts
+  ansible.builtin.command:
+    argv:
+      - chage
+      - --maxdays
+      - "{{ users_add_password_max_days }}"
+      - --inactive
+      - "{{ users_add_password_inactive_days }}"
+      - "{{ item.username }}"
+  loop: "{{ users_add_userlist | default([]) }}"
+  loop_control:
+    label: "{{ item.username }}"  # avoid printing the full record (contains initialpassword)
+  vars:
+    # shadow fields after the name: password, lastchg, min, max, warn, inactive, ...
+    users_add_shadow: "{{ ansible_facts.getent_shadow[item.username] | default(['', '', '', '', '', '']) }}"
+    users_add_wanted_inactive: "{{ '' if (users_add_password_inactive_days | int) < 0 else (users_add_password_inactive_days | string) }}"
+  when: >-
+    users_add_shadow[3] != (users_add_password_max_days | string)
+    or users_add_shadow[5] != users_add_wanted_inactive
+  changed_when: true
+
 - name: Add additional public keys
   ansible.posix.authorized_key:
     key: "{{ item.public_key }}"
