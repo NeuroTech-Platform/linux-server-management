@@ -4,13 +4,15 @@
 #
 # This playbook performs comprehensive server setup and hardening by:
 # 1. Creating user accounts with SSH key management
-# 2. Applying CIS-based security hardening via konstruktoid.hardening
+# 2. Applying CIS-based security hardening with the konstruktoid.hardening collection
+#    (tasks/hardening.yml)
 # 3. Configuring system security policies and access controls
 #
 # Requirements:
 #   - Target systems: Ubuntu 26.04+, Debian 13+
-#   - Ansible 2.9+
-#   - Internet connectivity (for downloading hardening role)
+#   - ansible-core 2.18+
+#   - The collections of requirements.yml on the control node:
+#     ansible-galaxy collection install --force -r requirements.yml
 #   - SSH key access to target hosts
 #   - Variables defined under inventories/<env>/group_vars or inventories/<env>/host_vars
 #
@@ -19,25 +21,36 @@
 #   - AUDITD_ACTION_MAIL_ACCT: Email address for audit alerts
 #   - MANAGE_UFW: Enable/disable UFW firewall management (true/false)
 #   - UFW_OUTGOING_TRAFFIC: List of allowed outbound traffic rules
-#   - REBOOT_UBUNTU: Allow automatic reboots for updates (true/false)
+#   - AUTO_UPDATES_OPTIONS.reboot: Allow automatic reboots for updates (true/false)
 #   - SSHD_ADMIN_NET: List of networks allowed for SSH admin access
+#   - ENABLE_2FA: Enable/disable 2FA globally (true/false)
+#   - LOGIND_HARDENING: systemd-logind settings
 #
 # Optional Variables:
 #   - MANAGE_USERS: Enable/disable user management (default: true)
-#   - Various other hardening options (see variable definitions below)
+#   - PRE_RUN_EXTRA_COMMANDS: Shell commands run as root before the hardening roles
+#     (for example firewall rules a host needs before UFW switches to default deny)
+#   - POST_RUN_EXTRA_COMMANDS: Shell commands run as root after the hardening roles
+#   - MANAGE_* and DISABLE_* switches that skip single hardening roles, and the other
+#     hardening options (see tasks/hardening.yml and docs/inventory.md)
 #
 # Usage:
 #   ansible-playbook -i inventory setup-playbook.yml
 #   ansible-playbook -i inventory setup-playbook.yml --tags users
+#   ansible-playbook -i inventory setup-playbook.yml --tags hardening-ssh
 #   ansible-playbook -i inventory setup-playbook.yml --skip-tags hardening
 #
-# Based on: https://github.com/konstruktoid/ansible-role-hardening
+# Based on: https://github.com/konstruktoid/ansible-collection-hardening
 # Licensed under: Apache License 2.0
 #
 
 - name: Linux Server Setup and Hardening
   hosts: all
   any_errors_fatal: true
+  # The hardening roles leave their handlers to the flushes in tasks/hardening.yml. If a task
+  # fails before them, the handlers notified so far (SSH restart, update-grub, update-initramfs)
+  # still run; a rerun would not notify them again for files that no longer change.
+  force_handlers: true
 
   # Pre-flight checks to ensure required variables are defined
   pre_tasks:
@@ -58,6 +71,7 @@
           - SSHD_ADMIN_NET | length > 0
           - ENABLE_2FA is defined
           - ENABLE_2FA | type_debug == "bool"
+          - LOGIND_HARDENING is defined or not (MANAGE_LOGIND | default(true) | bool)
         fail_msg: |
           Missing required variables. Please ensure all mandatory variables are defined:
           - SSH_USERLIST: List of users to create
@@ -67,7 +81,29 @@
           - AUTO_UPDATES_OPTIONS.reboot: Allow automatic reboots for updates (true/false)
           - SSHD_ADMIN_NET: List of networks allowed for SSH admin access
           - ENABLE_2FA: Enable/disable 2FA globally (true/false)
+          - LOGIND_HARDENING: systemd-logind settings (unless MANAGE_LOGIND is false)
         success_msg: "All required variables validation passed"
+      tags: [validation, always]
+
+    # requirements.yml pins konstruktoid.hardening by commit, with its tag in a comment.
+    # The collection is installed on the control node, not downloaded by the play, so a
+    # stale copy would run silently.
+    - name: Check that the pinned konstruktoid.hardening collection is installed
+      ansible.builtin.assert:
+        that:
+          - hardening_collection_installed == hardening_collection_pinned
+        fail_msg: >-
+          konstruktoid.hardening {{ hardening_collection_installed | default('none', true) }} is installed,
+          requirements.yml pins {{ hardening_collection_pinned }}.
+          Run: ansible-galaxy collection install --force -r requirements.yml
+        success_msg: "konstruktoid.hardening {{ hardening_collection_installed }} is installed"
+      vars:
+        hardening_collection_installed: "{{ lookup('community.general.collection_version', 'konstruktoid.hardening') }}"
+        hardening_collection_pinned: >-
+          {{ lookup('ansible.builtin.file', playbook_dir ~ '/requirements.yml')
+             | regex_findall('konstruktoid[.]hardening[ \t\r\n]+version:[ \t]*[0-9a-f]{40}[ \t]+#[ \t]*v([0-9.]+)')
+             | first | default('no version') }}
+      run_once: true
       tags: [validation, always]
 
     - name: Display playbook execution information
@@ -130,6 +166,9 @@
         name: users_add
         apply:
           become: true
+          # Tags on an include_role only select the include itself; the role's tasks run
+          # under --tags users only when the tags are repeated here.
+          tags: [users, user-management]
       vars:
         users_add_userlist: "{{ SSH_USERLIST }}"
         # users_add uses enable_2fa (role var), keep as-is.
@@ -145,148 +184,36 @@
       tags: [users, user-management, handlers]
 
     # ===================================================================
-    # HARDENING ROLE PREPARATION SECTION
-    # Download and prepare the konstruktoid.hardening role
+    # PRE-HARDENING SECTION
+    # Run custom commands that must be in place before the hardening roles act.
+    # The ufw role re-applies default deny in and out on every run, deletes every
+    # rule without the comment 'ansible managed', and the roles finish many
+    # minutes later, so firewall rules a host cannot run without belong here,
+    # with that comment: ufw records rules while it is inactive and loads them
+    # when it is enabled. Tagged with the hardening tags and hardening-ufw, so a
+    # run limited to the hardening or to the ufw role still executes it. bash runs
+    # the script without errexit and before any role installs ufw: start it with
+    # set -euo pipefail and install ufw first on hosts that do not ship it (Debian).
     # ===================================================================
 
-    - name: Clean existing hardening role directory
-      ansible.builtin.file:
-        path: "{{ lookup('env', 'HOME') }}/.ansible/roles/konstruktoid.hardening"
-        state: absent
-      delegate_to: localhost
-      run_once: true
-      tags: [hardening, setup, role-download]
-
-    - name: Create fresh directory for hardening role
-      ansible.builtin.file:
-        path: "{{ lookup('env', 'HOME') }}/.ansible/roles/konstruktoid.hardening"
-        state: directory
-        mode: '0755'
-      delegate_to: localhost
-      run_once: true
-      tags: [hardening, setup, role-download]
-
-    - name: Download konstruktoid.hardening role from GitHub
-      ansible.builtin.git:
-        repo: https://github.com/konstruktoid/ansible-role-hardening.git
-        dest: "{{ lookup('env', 'HOME') }}/.ansible/roles/konstruktoid.hardening"
-        version: '1c0a9f0954b88694281812167e799c6a4f45214f'  # v4.6.0
-      delegate_to: localhost
-      run_once: true
-      tags: [hardening, setup, role-download]
+    - name: Execute custom pre-hardening commands
+      ansible.builtin.shell: |
+        {{ PRE_RUN_EXTRA_COMMANDS }}
+      args:
+        executable: /bin/bash
+      become: true
+      when: PRE_RUN_EXTRA_COMMANDS is defined and PRE_RUN_EXTRA_COMMANDS | trim != ""
+      changed_when: false  # Prevent task from always reporting "changed"
+      tags: [pre-config, custom-commands, hardening, security, cis-hardening, hardening-ufw]
 
     # ===================================================================
     # SYSTEM HARDENING SECTION
-    # Apply CIS-based security hardening configurations
+    # Apply CIS-based security hardening, one role of the konstruktoid.hardening
+    # collection at a time (tasks/hardening.yml)
     # ===================================================================
 
     - name: Apply CIS-based system hardening via konstruktoid.hardening
-      ansible.builtin.include_role:
-        name: konstruktoid.hardening
-      vars:
-        # Suppress ansible-lint var-naming warning for third-party role variables
-        # noqa: var-naming[no-role-prefix]
-
-        # === SYSTEM UPDATE CONFIGURATION ===
-        # Modern automatic updates configuration (replaces old reboot_ubuntu)
-        automatic_updates:
-          enabled: "{{ AUTO_UPDATES_OPTIONS.enabled | default(true) }}"
-          only_security: "{{ AUTO_UPDATES_OPTIONS.only_security | default(true) }}"
-          reboot: "{{ AUTO_UPDATES_OPTIONS.reboot | default(true) }}"
-          reboot_from_time: "{{ AUTO_UPDATES_OPTIONS.reboot_from_time | default('2:00') }}"
-          reboot_time_margin_mins: "{{ AUTO_UPDATES_OPTIONS.reboot_time_margin_mins | default(20) }}"
-          custom_origins: "{{ AUTO_UPDATES_OPTIONS.custom_origins | default('') }}"
-
-        # === LOGIN AND SESSION MANAGEMENT ===
-        logind: "{{ LOGIND_HARDENING }}"                # Configure systemd-logind settings
-        session_timeout: "{{ SESSION_TIMEOUT | default(900) }}"  # Session timeout in seconds (15 min default)
-
-        # === PASSWORD AGING ===
-        # Defaults are CIS (60 days max, locked 30 days after expiry). Relax them
-        # per environment with PASSWORD_MAX_DAYS / PASSWORD_INACTIVE_DAYS. useradd
-        # applies these only to new accounts; users_add applies them to existing ones.
-        # The whole dict replaces the role default, so every key is repeated here.
-        login_defs:
-          home_mode: "0700"
-          login_retries: 5
-          login_timeout: 60
-          pass_max_days: "{{ PASSWORD_MAX_DAYS | default(60) }}"  # CIS: 60
-          pass_min_days: 1
-          pass_warn_age: 7
-          usergroups_enabled: true
-        useradd_template: "{{ playbook_dir }}/templates/useradd.j2"  # INACTIVE from PASSWORD_INACTIVE_DAYS (CIS: 30)
-
-        # === AUDIT AND LOGGING ===
-        auditd_action_mail_acct: "{{ AUDITD_ACTION_MAIL_ACCT }}"  # Email for audit alerts
-
-        # === NETWORK AND FIREWALL ===
-        ufw_outgoing_traffic: "{{ UFW_OUTGOING_TRAFFIC }}"        # UFW outbound traffic policy
-        manage_ufw: "{{ MANAGE_UFW }}"                            # Enable/disable UFW management
-        disable_wireless: "{{ DISABLE_WIRELESS | default(true) }}"               # Disable wireless interfaces
-
-        # === DNS RESOLVER (systemd-resolved) ===
-        # Exposed so operators on networks where DNSSEC validation fails
-        # ("DNSSEC validation failed: no-signature", common with CDN/CNAME
-        # mirrors like deb.debian.org) can override per inventory.
-        # The hardening role's arg spec accepts only: the string 'allow-downgrade'
-        # or a YAML boolean (true/false) -- NOT the string "false". So set e.g.
-        #   DNSSEC: false
-        # in host_vars/group_vars. Defaults match the konstruktoid.hardening role.
-        dnssec: "{{ DNSSEC | default('allow-downgrade') }}"            # allow-downgrade | true | false
-        dns_over_tls: "{{ DNS_OVER_TLS | default('opportunistic') }}"  # opportunistic | true | false
-
-        # === SSH CONFIGURATION ===
-        manage_ssh: "{{ MANAGE_SSH | default(true) }}"                               # Enable SSH hardening
-        sshd_admin_net: "{{ SSHD_ADMIN_NET }}"                                      # Networks allowed for SSH admin access
-        sshd_allow_users: "{{ SSH_USERLIST | map(attribute='username') | list }}"   # Users allowed SSH access
-        sshd_allow_groups: "{{ SSH_USERLIST | map(attribute='username') | list }}"  # Groups allowed SSH access
-        sshd_login_grace_time: "{{ SSHD_LOGIN_GRACE_TIME | default(60) }}"                        # SSH login grace period
-        sshd_max_auth_tries: "{{ SSHD_MAX_AUTH_TRIES | default(3) }}"                            # Maximum SSH auth attempts
-        sshd_allow_tcp_forwarding: "{{ SSHD_ALLOW_TCP_FORWARDING | default(false) }}"  # Allow SSH port forwarding
-        sshd_client_alive_interval: "{{ SSHD_TIMEOUT_SECS | default(300) }}"        # SSH client timeout (5 min default)
-        sshd_use_pam: "{{ ENABLE_2FA | bool or SSHD_USE_PAM | default(true) }}"
-        sshd_kbd_interactive_authentication: "{{ ENABLE_2FA | bool or SSHD_KBD_INTERACTIVE_AUTHENTICATION | default(true) }}"
-        sshd_password_authentication: "{{ SSHD_PASSWORD_AUTHENTICATION | default(false) }}"
-        sshd_authentication_methods: "{{ 'publickey,keyboard-interactive:pam' if (ENABLE_2FA | default(false) | bool) else 'publickey' }}"
-
-        # === SYSTEM SECURITY ===
-        disable_apport: true                                      # Disable Ubuntu crash reporting
-        disable_root_account: "{{ DISABLE_ROOT_ACCOUNT | default(true) }}"  # Disable root login
-        manage_users: "{{ MANAGE_USERS }}"                       # Enable user account management
-        manage_packages: true                                     # Enable package management (removal/installation)
-        delete_users: ["games", "gnats", "irc", "list", "news", "sync", "uucp", "ubuntu", "debian"]
-
-        # === SYSTEM COMPONENT MANAGEMENT ===
-        # Each option controls whether the hardening role manages specific system components
-        manage_motdnews: "{{ MANAGE_MOTDNEWS | default(true) }}"              # Message of the day
-        manage_kernel: "{{ MANAGE_KERNEL | default(true) }}"                  # Kernel parameters
-        manage_kernel_modules: "{{ MANAGE_KERNEL_MODULES | default(true) }}"  # Kernel module blacklisting
-        manage_systemd: "{{ MANAGE_SYSTEMD | default(true) }}"                # Systemd service hardening
-        manage_faillock: "{{ MANAGE_FAILLOCK | default(true) }}"              # Account lockout policies
-        manage_fstab: "{{ MANAGE_FSTAB | default(true) }}"                    # Filesystem mount options
-        manage_mounts: "{{ MANAGE_MOUNTS | default(true) }}"                  # Mount point security
-        manage_pam: "{{ MANAGE_PAM | default(true) }}"                        # PAM configuration
-        manage_pwquality: "{{ MANAGE_PWQUALITY | default(true) }}"            # Password quality rules
-        manage_postfix: "{{ MANAGE_POSTFIX | default(true) }}"                # Mail server configuration
-        manage_netplan: "{{ MANAGE_NETPLAN | default(true) }}"                # Network configuration
-        manage_resolved: "{{ MANAGE_RESOLVED | default(true) }}"              # DNS resolver configuration
-        manage_hosts: "{{ MANAGE_HOSTS | default(true) }}"                    # Hosts file management
-        manage_issue: "{{ MANAGE_ISSUE | default(true) }}"                    # Login banner configuration
-        manage_logind: "{{ MANAGE_LOGIND | default(true) }}"                  # Login manager configuration
-        manage_suid_sgid_permissions: "{{ SUID_SGID_PERMISSIONS | default(true) }}"  # SUID/SGID file permissions
-        manage_path: "{{ MANAGE_PATH | default(true) }}"                      # PATH environment variable security
-
-        # === PACKAGE MANAGEMENT ===
-        # Dynamically generate packages blocklist excluding mandatory packages
-        packages_blocklist: "{{
-          (lookup('ansible.builtin.file', lookup('env', 'HOME') + '/.ansible/roles/konstruktoid.hardening/defaults/main.yml')
-          | from_yaml)['packages_blocklist']
-          | difference((MANDATORY_PACKAGES | default([])))
-          }}"
-        # temp: coming upstream renaming. Change the name permanently once
-        # https://github.com/konstruktoid/ansible-role-hardening/pull/981 is merged
-        blocked_installed_packages: "{{ packages_blocklist }}"
-      tags: [hardening, security, cis-hardening]
+      ansible.builtin.import_tasks: tasks/hardening.yml
 
     # ===================================================================
     # POST-CONFIGURATION SECTION
@@ -303,25 +230,20 @@
       changed_when: false  # Prevent task from always reporting "changed"
       tags: [post-config, custom-commands]
 
-    - name: Create PAM MOTD configuration for Debian-family (erased by hardening manage_pam config template)
-      ansible.builtin.lineinfile:
-        path: /etc/pam.d/sshd
-        line: "session optional pam_motd.so motd=/var/cache/motd-security-status"
-        insertafter: "# Print the message of the day upon successful login"
-        state: present
-      become: true
-      when: ansible_facts["os_family"] == "Debian"
-
   # Post-execution validation and reporting
   post_tasks:
-    - name: Verify SSH service is running and enabled
+    # Ubuntu serves SSH through socket activation: the konstruktoid.hardening.ssh role leaves
+    # ssh.service disabled and stopped, and ssh.socket holds the port. One active unit is enough.
+    - name: Verify SSH is served by the service or by its socket
       ansible.builtin.systemd:
-        name: ssh
+        name: "{{ item }}"
         state: started
-        enabled: true
       check_mode: true
       register: ssh_status
       failed_when: false
+      loop:
+        - ssh.service
+        - ssh.socket
       tags: [validation, post-check]
 
     - name: Verify UFW firewall status (if managed)
@@ -339,10 +261,14 @@
           - "===== SETUP COMPLETION SUMMARY ====="
           - "Host: {{ inventory_hostname }}"
           - "Users validated via this playbook: {{ SSH_USERLIST | length }}"
-          - "Hardening applied: {{ 'Yes' if (MANAGE_UFW | default(false)) else 'Partial' }}"
-          - "SSH service status: {{ 'Running' if ssh_status.status.ActiveState == 'active' else 'Check required' }}"
+          - "Hardening: konstruktoid.hardening {{ lookup('community.general.collection_version', 'konstruktoid.hardening') }}"
+          - "SSH service status: {{ 'Running' if ssh_active_units | length > 0 else 'Check required' }}"
           - "UFW status: {{ ufw_status.stdout.split('\n')[0] if (MANAGE_UFW | default(false) and ufw_status is defined) else 'Not managed' }}"
           - "====================================="
+      vars:
+        ssh_active_units: >-
+          {{ ssh_status.results | selectattr('status', 'defined') | map(attribute='status.ActiveState')
+             | select('equalto', 'active') | list }}
       tags: [info, summary]
 
     - name: Reminder about next steps
@@ -353,5 +279,5 @@
           - "2. Verify sudo access for admin users"
           - "3. Review firewall rules if UFW was configured"
           - "4. Check system logs for any errors: journalctl -xe"
-          - "5. Consider rebooting to ensure all changes take effect"
+          - "5. Reboot: the kernel parameters written to GRUB (lockdown, vsyscall, slub_debug) apply only after a reboot"
       tags: [info, reminder]

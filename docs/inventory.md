@@ -150,7 +150,9 @@ SSH_USERLIST:
     public_key: "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAC..."
 
 # Environment-specific settings
-AUTO_UPDATES_OPTIONS: true
+AUTO_UPDATES_OPTIONS:
+  enabled: true
+  reboot: false
 MANAGE_UFW: true
 DISABLE_WIRELESS: false
 ```
@@ -182,6 +184,66 @@ SESSION_TIMEOUT: 900
 # Web-specific settings
 nginx_worker_processes: auto
 ssl_protocols: "TLSv1.2 TLSv1.3"
+```
+
+### Hardening Role Switches
+
+`tasks/hardening.yml` includes one role of the [konstruktoid.hardening collection](https://github.com/konstruktoid/ansible-collection-hardening) per area. These variables skip a role when set to `false`. All default to `true`, except `MANAGE_UFW`, which is required.
+
+| Variable | Role |
+|----------|------|
+| `MANAGE_UFW` | `ufw` |
+| `MANAGE_RESOLVED` | `resolvedconf` |
+| `MANAGE_SSH` | `ssh` |
+| `MANAGE_POSTFIX` | `postfix` |
+| `MANAGE_KERNEL` | `kernel` |
+| `MANAGE_MOUNTS` | `mount` |
+| `AUTO_UPDATES_OPTIONS.enabled` | `automatic_updates` |
+| `MANAGE_SYSTEMD` | `systemdconf` |
+| `MANAGE_LOGIND` | `logindconf` |
+| `MANAGE_NETPLAN` | `netplan` |
+| `MANAGE_HOSTS` | `tcpwrappers` |
+| `MANAGE_APPARMOR` | `apparmor` |
+| `DISABLE_WIRELESS` | `disable_wireless` |
+| `MANAGE_PATH` | `paths` |
+| `MANAGE_ISSUE` | `issue` |
+| `DISABLE_ROOT_ACCOUNT` | `lock_root` |
+| `MANAGE_MOTDNEWS` | `motd_news` |
+| `MANAGE_KERNEL_MODULES` | `kernel_modules` |
+| `MANAGE_USERS` | `users_add` and `delete_users` |
+| `MANAGE_AIDE` | `aide` |
+
+`MANAGE_FAILLOCK`, `MANAGE_PAM` and `MANAGE_PWQUALITY` are passed to the `password_management` role. The other roles always run. `--tags hardening-<role>` runs a single role and `--skip-tags hardening-<role>` skips one.
+
+Any other role variable, for example `sshd_kex_algorithms`, `kernel_lockdown` or `misc_modules_blocklist`, can be set in `group_vars` or `host_vars`. Only the variables that `tasks/hardening.yml` passes to a role outrank the inventory.
+
+Defaults worth knowing:
+- The `kernel` role writes `lockdown=confidentiality`, `vsyscall=none` and `slub_debug=P` to GRUB; they apply after a reboot. Relax them with `kernel_lockdown: integrity`, `allow_virtual_system_calls: true` or `slub_debugger_poisoning: false`. The role does not remove a lockdown or slub drop-in it wrote earlier.
+- The `sysctl` role disables io_uring for every process (`sysctl_io_uring_disabled: 2`).
+- On Ubuntu 24.04 (OpenSSH 9.6) set `sshd_kex_algorithms` without `mlkem768x25519-sha256` and `sntrup761x25519-sha512`, which that version does not know. Otherwise the validated `sshd_config` write fails and the run stops.
+
+`MANAGE_FSTAB`, `SUID_SGID_PERMISSIONS` and `REBOOT_UBUNTU` no longer exist: no collection role reads them.
+
+### AIDE Rules
+
+The `aide` role builds the integrity database from the distribution's AIDE configuration and the exclusions in `aide_dir_exclusions`. On its own the role only adds exclusion lines. On the Debian family, `tasks/hardening.yml` therefore writes `/etc/aide/aide.conf.d/99_aide_exclusions` with exactly the entries of `aide_dir_exclusions` (or of the role default), so an entry removed from the list stops being excluded, and writes the AIDE selection lines of `AIDE_EXTRA_RULES` to `/etc/aide/aide.conf.d/98_aide_extra_rules`. Both files are checked with `aide --config-check` before they replace the old ones; without `AIDE_EXTRA_RULES` the second file is removed. Both are in place before the role runs, so the first database is built with them.
+
+- Entries are PCRE2 regular expressions matched from the start of the path. Exclude a directory with `(/|\z)`, which covers its content: AIDE 0.18 still descends into a directory when only the directory's own entry is excluded.
+- End a pattern with `\z`, not `$`, which also matches before a newline at the end of a file name.
+- The distribution's rules come first and decide when both match a path. `aide --path-check=f:/some/path` shows the rule that decides.
+- A rule that keeps checking what stays stable is better than an exclusion: `VarInode` for files rewritten with the same content, `VarFile` for files touched or rewritten on a schedule, `VarDir` for directories whose timestamps change, `ActLog` or `Log` for growing logs, `LowDELog` for rotated logs with a date suffix (logrotate `dateext`).
+- AIDE compares against a fixed baseline. A changed rule set needs a new one (docs/security.md, File Integrity Monitoring).
+
+```yaml
+aide_dir_exclusions:            # the role default, anchored
+  - '/var/lib/docker(/|\z)'
+  - '/var/lib/lxcfs(/|\z)'
+  - '/var/lib/private/systemd(/|\z)'
+  - '/var/log/audit(/|\z)'
+  - '/var/log/journal(/|\z)'
+AIDE_EXTRA_RULES:
+  - '/var/log/sudo\.log\z f Log'
+  - '/var/log/([a-z0-9_-]+/)?[a-z][a-z0-9_.-]*-20[0-9]{6}(\.(gz|xz))?\z f LowDELog'
 ```
 
 ## Host Variables
@@ -250,7 +312,9 @@ SSH_USERLIST:
        public_key: "ssh-ed25519 AAAAC3..."
    
    # Environment settings
-   AUTO_UPDATES_OPTIONS: true
+   AUTO_UPDATES_OPTIONS:
+     enabled: true
+     reboot: false
    MANAGE_UFW: true
    ```
 
@@ -349,10 +413,11 @@ SSH_USERLIST:
     public_key: "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAC..."
 
 # Staging-specific settings
-AUTO_UPDATES_OPTIONS: false  # Manual updates in staging
+AUTO_UPDATES_OPTIONS:
+  enabled: false  # skips the automatic_updates role; does not turn off unattended-upgrades already enabled on the host
+  reboot: false   # required by the pre-flight; not applied while enabled is false
 MANAGE_UFW: true
 DISABLE_WIRELESS: true
-REBOOT_UBUNTU: false  # Prevent automatic reboots
 ```
 
 #### 3. Vault File (`inventories/staging/group_vars/all/vault.yml`)

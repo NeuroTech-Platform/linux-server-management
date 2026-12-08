@@ -6,10 +6,16 @@
     "on the first day of the month"
   ],
   "enabledManagers": [
-    "ansible-galaxy"
+    "ansible-galaxy",
+    "custom.regex"
   ],
   "minimumReleaseAge": "7 days",
+  "minimumReleaseAgeBehaviour": "timestamp-required",
+  "internalChecksFilter": "strict",
   "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "automerge": false
+  },
   "prBodyColumns": [
     "Package",
     "Change",
@@ -24,13 +30,26 @@
       "/(^|/)requirements-lint\\.ya?ml$/"
     ]
   },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "konstruktoid.hardening is pinned by git commit in requirements.yml and requirements-lint.yml, with its tag in a comment, so the installed code is the code in git. One update changes commit and tag together in both files.",
+      "managerFilePatterns": [
+        "/(^|/)requirements(-lint)?\\.yml$/"
+      ],
+      "matchStrings": [
+        "- name: (?<depName>konstruktoid\\.hardening)\\n\\s+version: (?<currentDigest>[0-9a-f]{40})\\s+# (?<currentValue>v\\d+\\.\\d+\\.\\d+)\\n\\s+source: https://github\\.com/(?<packageName>[\\w.-]+/[\\w.-]+?)\\.git\\n"
+      ],
+      "datasourceTemplate": "github-tags"
+    }
+  ],
   "packageRules": [
     {
       "description": "Group the pinned Ansible collections into one PR and auto-merge patch/minor once CI is green; majors stay manual. requirements.yml is matched above so these bumps run the full integration test.",
       "matchManagers": [
         "ansible-galaxy"
       ],
-      "matchPackageNames": [
+      "matchDepNames": [
         "ansible.posix",
         "community.general",
         "community.crypto"
@@ -43,15 +62,36 @@
       "automerge": true
     },
     {
-      "description": "konstruktoid roles change the hardening surface: keep them as individual, human-reviewed PRs (no auto-merge). Per-role PR titles are also required by deps-new-version-test.yml, which greps the title to pick the test playbook and rewrite the pinned SHA.",
+      "description": "konstruktoid.docker_rootless changes the hardened hosts: keep it as an individual, human-reviewed PR (no auto-merge). Looked up through GitHub tags, which carry the release dates the week's hold-off needs (plain git tags carry none). deps-new-version-test.yml greps the PR title to pick the test playbook and rewrite the pinned commit in install-docker-rootless.yml.",
       "matchManagers": [
         "ansible-galaxy"
       ],
-      "matchPackageNames": [
-        "konstruktoid.hardening",
+      "matchDepNames": [
         "konstruktoid.docker_rootless"
       ],
+      "overrideDatasource": "github-tags",
+      "overridePackageName": "konstruktoid/ansible-role-docker-rootless",
       "automerge": false
+    },
+    {
+      "description": "konstruktoid.hardening changes the hardening surface: one human-reviewed PR per release (no auto-merge). Its title 'Update dependency konstruktoid.hardening to vX.Y.Z' makes deps-new-version-test.yml run the hardening test with AIDE.",
+      "matchManagers": [
+        "custom.regex"
+      ],
+      "matchDepNames": [
+        "konstruktoid.hardening"
+      ],
+      "automerge": false
+    },
+    {
+      "description": "The ansible-galaxy manager would read the commit pin of konstruktoid.hardening as a version; the regex manager handles it instead.",
+      "matchManagers": [
+        "ansible-galaxy"
+      ],
+      "matchDepNames": [
+        "konstruktoid.hardening"
+      ],
+      "enabled": false
     }
   ]
 }

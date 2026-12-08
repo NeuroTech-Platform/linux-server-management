@@ -37,12 +37,14 @@ Vagrant.configure("2") do |config|
       a.limit = "all"
       a.playbook = test_playbook
       a.extra_vars = {
-        "sshd_admin_net" => ["0.0.0.0/0"],
+        "ufw_admin_net" => ["0.0.0.0/0"],
+        # The test playbooks allow SSH_USERLIST users only; keep the vagrant user in.
+        "sshd_allow_users" => [],
         "sshd_allow_groups" => ["vagrant", "sudo", "ubuntu"],
         "ansible_python_interpreter" => "/usr/bin/python3",
         # AIDE init is slow; only exercise it when asked (CI enables it for
-        # konstruktoid version bumps). Defaults off for fast local/dep runs.
-        "manage_aide" => ENV.fetch("MANAGE_AIDE", "false") == "true",
+        # konstruktoid.hardening bumps). Defaults off for fast local/dep runs.
+        "MANAGE_AIDE" => ENV.fetch("MANAGE_AIDE", "false") == "true",
       }
      end
    end
@@ -68,10 +70,11 @@ Vagrant.configure("2") do |config|
       a.extra_vars = {
         "ansible_become_pass" => "vagrant",
         "ansible_python_interpreter" => "/usr/bin/python3",
-        "sshd_admin_net" => ["0.0.0.0/0"],
+        "ufw_admin_net" => ["0.0.0.0/0"],
+        "sshd_allow_users" => [],
         "sshd_allow_groups" => ["vagrant", "sudo", "debian", "ubuntu"],
         "system_upgrade" => "false",
-        "manage_aide" => "false"
+        "MANAGE_AIDE" => "false"
       }
     end
   end

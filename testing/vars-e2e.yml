@@ -1,0 +1,25 @@
+# Overrides of vars.yml for e2e-hardened-then-install-docker-rootless.yml. Loaded after
+# vars.yml in vars_files, so these values win.
+---
+# Keep tests fast and reduce disk churn in ephemeral CI VMs.
+MANAGE_AIDE: false
+# Avoid user management side effects in tests.
+MANAGE_USERS: false
+# Keep the test stable: no reboots during provisioning.
+AUTO_UPDATES_OPTIONS:
+  enabled: true
+  only_security: true
+  reboot: false
+  reboot_from_time: "2:00"
+  reboot_time_margin_mins: 20
+  custom_origins: []
+# Mirror typical docker-host guidance: don't kill the docker user's processes.
+LOGIND_HARDENING:
+  killuserprocesses: true
+  killexcludeusers:
+    - root
+    - vagrant
+    - dockeruser
+  idleaction: lock
+  idleactionsec: 15min
+  removeipc: true

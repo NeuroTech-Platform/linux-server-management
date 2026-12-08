@@ -192,9 +192,12 @@
       # Script to generate security status for MOTD display
       # This script contains all the complex logic and generates a cache file
 
-      # Output file for MOTD content
+      # Output file for MOTD content. The content is built in a private file under /run and
+      # then written into the output file in place, so /var/cache itself does not change
+      # every hour (AIDE watches the directory).
       OUTPUT_FILE="/var/cache/motd-security-status"
-      TEMP_FILE="${OUTPUT_FILE}.tmp"
+      TEMP_FILE="$(mktemp /run/motd-security-status.XXXXXX)" || exit 1
+      trap 'rm -f "$TEMP_FILE"' EXIT
 
       # Colors for output
       RED='\033[0;31m'
@@ -288,8 +291,8 @@
       write_output "==============================\n"
       write_output "\n"
 
-      # Atomically move temp file to final location
-      mv "$TEMP_FILE" "$OUTPUT_FILE"
+      # Replace the content in place
+      cat "$TEMP_FILE" > "$OUTPUT_FILE"
 
       # Set proper permissions
       chmod 644 "$OUTPUT_FILE"

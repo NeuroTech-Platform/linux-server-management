@@ -184,9 +184,9 @@ Host bastion-server
     ServerAliveCountMax 3
 ```
 
-#### SSH Server Hardening (Applied by konstruktoid.hardening)
+#### SSH Server Hardening (konstruktoid.hardening.ssh)
 ```yaml
-# SSH configuration enforced by hardening role
+# Example of what the ssh role hardens; the values on a host: sudo sshd -T
 sshd_config_settings:
   Protocol: 2
   PermitRootLogin: no
@@ -264,7 +264,7 @@ users_add_userlist:
 
 #### Password Policies
 ```yaml
-# PAM password quality settings (managed by hardening role)
+# Example of PAM password quality settings; the password_management role's values: /etc/security/pwquality.conf
 pwquality_settings:
   minlen: 14          # Minimum password length
   minclass: 3         # Minimum character classes
@@ -317,7 +317,7 @@ operator_user ALL=(ALL) ALL, !/bin/su, !/usr/bin/sudo, !/bin/bash, !/bin/sh
 
 ### CIS Benchmark Compliance
 
-The project implements CIS (Center for Internet Security) benchmarks through the konstruktoid.hardening role:
+The project implements CIS (Center for Internet Security) benchmarks through the roles of the konstruktoid.hardening collection (`tasks/hardening.yml`):
 
 #### Level 1 Controls (Automated)
 - Remove unnecessary software packages
@@ -359,7 +359,7 @@ security_extensions:
 
 #### Mount Options Security
 ```bash
-# Secure mount options (managed by hardening role)
+# Example of secure mount options; the mount role handles /proc, /dev/shm and a systemd tmp.mount for /tmp
 /tmp tmpfs defaults,nodev,nosuid,noexec 0 0
 /var/tmp tmpfs defaults,nodev,nosuid,noexec 0 0
 /dev/shm tmpfs defaults,nodev,nosuid,noexec 0 0
@@ -380,10 +380,11 @@ find / -nouser -o -nogroup 2>/dev/null    # Orphaned files
 
 #### UFW (Uncomplicated Firewall) Setup
 ```yaml
-# Basic UFW configuration via hardening role
+# Example of a UFW configuration. The ufw role itself opens inbound only SSH from SSHD_ADMIN_NET
+# and outbound only UFW_OUTGOING_TRAFFIC; it deletes every rule without the comment 'ansible managed'.
 ufw_configuration:
   default_incoming: deny
-  default_outgoing: allow
+  default_outgoing: deny     # only UFW_OUTGOING_TRAFFIC is allowed out
   default_routed: deny
   
 ufw_rules:
@@ -566,10 +567,11 @@ rsyslog_configuration:
 
 #### File Integrity Monitoring
 ```bash
-# AIDE (Advanced Intrusion Detection Environment)
-aide --init                    # Initialize database
-mv /var/lib/aide/aide.db.new /var/lib/aide/aide.db
-aide --check                   # Check for changes
+# AIDE (Advanced Intrusion Detection Environment); Debian and Ubuntu need --config
+aide --check --config /etc/aide/aide.conf      # Check for changes
+# New baseline, once the last report is reviewed or the rules changed (docs/inventory.md, AIDE Rules)
+aide --update --config /etc/aide/aide.conf     # Check and write /var/lib/aide/aide.db.new
+cp /var/lib/aide/aide.db.new /var/lib/aide/aide.db
 
 # Tripwire alternative - simple checksum monitoring
 find /etc /bin /sbin /usr/bin /usr/sbin -type f -exec sha256sum {} \; > /var/lib/checksums.db
@@ -614,7 +616,6 @@ unattended_upgrades:
 # Local vulnerability assessment
 lynis audit system               # Security audit tool
 chkrootkit                      # Rootkit detection
-rkhunter --check               # Rootkit hunter
 
 # Network vulnerability scanning
 nmap -sV --script vuln target_host
@@ -868,7 +869,7 @@ All critical security controls remain at CIS standards:
 - ✅ No X11/TCP forwarding
 - ✅ Proper audit logging
 - ✅ UFW firewall with default deny
-- ✅ System hardening via konstruktoid.hardening
+- ✅ System hardening via the konstruktoid.hardening collection
 
 ## Conclusion
 
@@ -888,4 +889,4 @@ Security is an ongoing process requiring continuous attention, monitoring, and i
 - [CIS Benchmarks](https://www.cisecurity.org/cis-benchmarks/)
 - [NIST Cybersecurity Framework](https://www.nist.gov/cyberframework)
 - [OWASP Top 10](https://owasp.org/www-project-top-ten/)
-- [konstruktoid Security Hardening](https://github.com/konstruktoid/ansible-role-hardening)
+- [konstruktoid.hardening collection](https://github.com/konstruktoid/ansible-collection-hardening)

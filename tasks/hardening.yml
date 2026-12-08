@@ -1,0 +1,546 @@
+---
+#
+# CIS-based hardening with the konstruktoid.hardening collection
+#
+# Imported by setup-playbook.yml and by the test playbooks in testing/, so CI runs the
+# same roles, order, conditions and variables as a real run.
+#
+# The collection has one role per area and no umbrella role. Each role reads its own
+# defaults, the inventory and the variables passed here. Variables passed to an
+# include outrank group_vars and host_vars, so only the playbook's own mappings are
+# passed; every other role variable stays configurable in the inventory.
+#
+# Tags: --tags hardening runs every role, --tags hardening-<role> runs one role
+# (for example hardening-ssh), --skip-tags hardening-<role> skips one.
+#
+# Roles not included: chrony (timesyncd is used), disable_ipv6 (IPv6 stays enabled),
+# firewalld and selinux (Red Hat family only).
+#
+
+- name: Apply CIS-based hardening with the konstruktoid.hardening collection
+  become: true
+  tags: [hardening, security, cis-hardening]
+  vars:
+    # Helper names only. Block variables outrank the inventory, so role variables
+    # must not be set at this level.
+    hardening_ssh_usernames: "{{ SSH_USERLIST | map(attribute='username') | list }}"
+    # Where the installed collection's roles can be, in the order Ansible looks for the
+    # collection: the playbook's collections directory first, then COLLECTIONS_PATHS.
+    # The two role defaults files below are found there.
+    hardening_roles_dirs: "{{
+      ([playbook_dir ~ '/collections'] + (query('ansible.builtin.config', 'COLLECTIONS_PATHS') | first))
+      | product(['ansible_collections/konstruktoid/hardening/roles'])
+      | map('ansible.builtin.path_join') | list
+      }}"
+    hardening_packages_defaults: "{{
+      lookup('ansible.builtin.first_found',
+        hardening_roles_dirs | product(['packages/defaults/main.yml']) | map('ansible.builtin.path_join') | list)
+      }}"
+    hardening_aide_defaults: "{{
+      lookup('ansible.builtin.first_found',
+        hardening_roles_dirs | product(['aide/defaults/main.yml']) | map('ansible.builtin.path_join') | list)
+      }}"
+  block:
+    - name: Hardening | ufw
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.ufw
+        apply:
+          become: true
+          tags: [hardening-ufw]
+      vars:
+        ufw_admin_net: "{{ SSHD_ADMIN_NET }}"              # Networks allowed to reach SSH
+        ufw_outgoing_traffic: "{{ UFW_OUTGOING_TRAFFIC }}"  # Outbound traffic allowed through default deny
+      when: MANAGE_UFW | bool
+      tags: [hardening-ufw]
+
+    - name: Hardening | resolvedconf
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.resolvedconf
+        apply:
+          become: true
+          tags: [hardening-resolvedconf]
+      vars:
+        # Exposed so operators on networks where DNSSEC validation fails
+        # ("DNSSEC validation failed: no-signature", common with CDN/CNAME
+        # mirrors like deb.debian.org) can override per inventory.
+        # The role's argument spec accepts only the string 'allow-downgrade'
+        # or a YAML boolean (true/false), NOT the string "false". So set e.g.
+        #   DNSSEC: false
+        # in host_vars/group_vars. Defaults match the resolvedconf role.
+        dnssec: "{{ DNSSEC | default('allow-downgrade') }}"            # allow-downgrade | true | false
+        dns_over_tls: "{{ DNS_OVER_TLS | default('opportunistic') }}"  # opportunistic | true | false
+      when: MANAGE_RESOLVED | default(true) | bool
+      tags: [hardening-resolvedconf]
+
+    - name: Hardening | package_management
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.package_management
+        apply:
+          become: true
+          tags: [hardening-package_management]
+      tags: [hardening-package_management]
+
+    - name: Hardening | packages
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.packages
+        apply:
+          become: true
+          tags: [hardening-packages]
+      vars:
+        # The role's blocklist without the packages a host must keep.
+        packages_blocklist: "{{
+          (lookup('ansible.builtin.file', hardening_packages_defaults) | from_yaml).packages_blocklist
+          | difference(MANDATORY_PACKAGES | default([]))
+          }}"
+      tags: [hardening-packages]
+
+    - name: Hardening | ssh
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.ssh
+        apply:
+          become: true
+          tags: [hardening-ssh]
+      vars:
+        # Keep the explicit cipher, key exchange, MAC and host key lists and RequiredRSASize.
+        # With true, the role leaves them to a system crypto policy, which Debian and Ubuntu
+        # do not have, so OpenSSH's built-in lists would apply.
+        use_crypto_policies: false
+        sshd_allow_users: "{{ hardening_ssh_usernames }}"                             # Users allowed SSH access
+        sshd_allow_groups: "{{ hardening_ssh_usernames }}"                            # Groups allowed SSH access
+        sshd_login_grace_time: "{{ SSHD_LOGIN_GRACE_TIME | default(60) }}"            # SSH login grace period
+        sshd_max_auth_tries: "{{ SSHD_MAX_AUTH_TRIES | default(3) }}"                 # Maximum SSH auth attempts
+        sshd_allow_tcp_forwarding: "{{ SSHD_ALLOW_TCP_FORWARDING | default(false) }}"  # Allow SSH port forwarding
+        sshd_client_alive_interval: "{{ SSHD_TIMEOUT_SECS | default(300) }}"          # SSH client timeout (5 min default)
+        sshd_use_pam: "{{ ENABLE_2FA | bool or SSHD_USE_PAM | default(true) }}"
+        sshd_kbd_interactive_authentication: "{{ ENABLE_2FA | bool or SSHD_KBD_INTERACTIVE_AUTHENTICATION | default(true) }}"
+        sshd_password_authentication: "{{ SSHD_PASSWORD_AUTHENTICATION | default(false) }}"
+        sshd_authentication_methods: "{{ 'publickey,keyboard-interactive:pam' if (ENABLE_2FA | default(false) | bool) else 'publickey' }}"
+      when: MANAGE_SSH | default(true) | bool
+      tags: [hardening-ssh]
+
+    # The ssh role removes every pam_motd line from /etc/pam.d/sshd. This line shows the
+    # security status that users_add writes to /var/cache/motd-security-status.
+    - name: Hardening | restore the security status line of the SSH login message
+      ansible.builtin.lineinfile:
+        path: /etc/pam.d/sshd
+        line: "session optional pam_motd.so motd=/var/cache/motd-security-status"
+        insertafter: "# Print the message of the day upon successful login"
+        state: present
+      when: ansible_facts.os_family == "Debian"
+      tags: [hardening-ssh]
+
+    - name: Hardening | apport
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.apport
+        apply:
+          become: true
+          tags: [hardening-apport]
+      tags: [hardening-apport]
+
+    - name: Hardening | postfix
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.postfix
+        apply:
+          become: true
+          tags: [hardening-postfix]
+      when: MANAGE_POSTFIX | default(true) | bool
+      tags: [hardening-postfix]
+
+    - name: Hardening | sysctl
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.sysctl
+        apply:
+          become: true
+          tags: [hardening-sysctl]
+      tags: [hardening-sysctl]
+
+    # GRUB parameters (lockdown, vsyscall, slub_debug, page poisoning, pti) take effect
+    # at the next reboot.
+    - name: Hardening | kernel
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.kernel
+        apply:
+          become: true
+          tags: [hardening-kernel]
+      when: MANAGE_KERNEL | default(true) | bool
+      tags: [hardening-kernel]
+
+    - name: Hardening | mount
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.mount
+        apply:
+          become: true
+          tags: [hardening-mount]
+      when: MANAGE_MOUNTS | default(true) | bool
+      tags: [hardening-mount]
+
+    - name: Hardening | automatic_updates
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.automatic_updates
+        apply:
+          become: true
+          tags: [hardening-automatic_updates]
+      vars:
+        automatic_updates:
+          only_security: "{{ AUTO_UPDATES_OPTIONS.only_security | default(true) }}"
+          reboot: "{{ AUTO_UPDATES_OPTIONS.reboot | default(true) }}"
+          reboot_from_time: "{{ AUTO_UPDATES_OPTIONS.reboot_from_time | default('2:00') }}"
+          reboot_time_margin_mins: "{{ AUTO_UPDATES_OPTIONS.reboot_time_margin_mins | default(20) }}"
+          custom_origins: "{{ AUTO_UPDATES_OPTIONS.custom_origins | default([], true) }}"
+      when: AUTO_UPDATES_OPTIONS.enabled | default(true) | bool
+      tags: [hardening-automatic_updates]
+
+    - name: Hardening | journald
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.journald
+        apply:
+          become: true
+          tags: [hardening-journald]
+      tags: [hardening-journald]
+
+    - name: Hardening | timesyncd
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.timesyncd
+        apply:
+          become: true
+          tags: [hardening-timesyncd]
+      tags: [hardening-timesyncd]
+
+    # After journald and timesyncd: several roles define a handler named "Reload systemd",
+    # and a notification runs the one loaded last. This role's version also re-executes
+    # systemd, which its configuration needs.
+    - name: Hardening | systemdconf
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.systemdconf
+        apply:
+          become: true
+          tags: [hardening-systemdconf]
+      when: MANAGE_SYSTEMD | default(true) | bool
+      tags: [hardening-systemdconf]
+
+    - name: Hardening | prelink
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.prelink
+        apply:
+          become: true
+          tags: [hardening-prelink]
+      tags: [hardening-prelink]
+
+    - name: Hardening | logindconf
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.logindconf
+        apply:
+          become: true
+          tags: [hardening-logindconf]
+      vars:
+        logind: "{{ LOGIND_HARDENING }}"                          # systemd-logind settings
+        session_timeout: "{{ SESSION_TIMEOUT | default(900) }}"  # Idle session timeout in seconds
+      when: MANAGE_LOGIND | default(true) | bool
+      tags: [hardening-logindconf]
+
+    - name: Hardening | netplan
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.netplan
+        apply:
+          become: true
+          tags: [hardening-netplan]
+      when: MANAGE_NETPLAN | default(true) | bool
+      tags: [hardening-netplan]
+
+    - name: Hardening | sudo
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.sudo
+        apply:
+          become: true
+          tags: [hardening-sudo]
+      tags: [hardening-sudo]
+
+    - name: Hardening | tcpwrappers
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.tcpwrappers
+        apply:
+          become: true
+          tags: [hardening-tcpwrappers]
+      when: MANAGE_HOSTS | default(true) | bool
+      tags: [hardening-tcpwrappers]
+
+    - name: Hardening | login_defs
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.login_defs
+        apply:
+          become: true
+          tags: [hardening-login_defs]
+      vars:
+        # Password aging. Defaults are CIS (60 days max, locked 30 days after expiry). Relax
+        # them per environment with PASSWORD_MAX_DAYS / PASSWORD_INACTIVE_DAYS. useradd
+        # applies these only to new accounts; users_add applies them to existing ones.
+        # The whole dict replaces the role default, so every key the template reads is
+        # repeated here.
+        login_defs:
+          home_mode: "0700"
+          login_retries: 5
+          login_timeout: 60
+          pass_max_days: "{{ PASSWORD_MAX_DAYS | default(60) }}"  # CIS: 60
+          pass_min_days: 1
+          pass_min_length: 15
+          pass_warn_age: 7
+          umask_value: "{{ umask_value | default('0077') }}"     # Same value as the umask role
+          usergroups_enabled: true
+      tags: [hardening-login_defs]
+
+    - name: Hardening | limits
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.limits
+        apply:
+          become: true
+          tags: [hardening-limits]
+      tags: [hardening-limits]
+
+    - name: Hardening | adduser
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.adduser
+        apply:
+          become: true
+          tags: [hardening-adduser]
+      vars:
+        # INACTIVE from PASSWORD_INACTIVE_DAYS (CIS: 30). The test playbooks run from testing/.
+        useradd_template: "{{
+          lookup('ansible.builtin.first_found',
+            [playbook_dir ~ '/templates/useradd.j2', playbook_dir ~ '/../templates/useradd.j2'])
+          }}"
+      tags: [hardening-adduser]
+
+    - name: Hardening | root_access
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.root_access
+        apply:
+          become: true
+          tags: [hardening-root_access]
+      tags: [hardening-root_access]
+
+    - name: Hardening | schedulers
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.schedulers
+        apply:
+          become: true
+          tags: [hardening-schedulers]
+      tags: [hardening-schedulers]
+
+    - name: Hardening | ctrlaltdel
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.ctrlaltdel
+        apply:
+          become: true
+          tags: [hardening-ctrlaltdel]
+      tags: [hardening-ctrlaltdel]
+
+    - name: Hardening | auditd
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.auditd
+        apply:
+          become: true
+          tags: [hardening-auditd]
+      vars:
+        auditd_action_mail_acct: "{{ AUDITD_ACTION_MAIL_ACCT }}"  # Email for audit alerts
+      tags: [hardening-auditd]
+
+    - name: Hardening | apparmor
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.apparmor
+        apply:
+          become: true
+          tags: [hardening-apparmor]
+      when: MANAGE_APPARMOR | default(true) | bool
+      tags: [hardening-apparmor]
+
+    - name: Hardening | disable_wireless
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.disable_wireless
+        apply:
+          become: true
+          tags: [hardening-disable_wireless]
+      when: DISABLE_WIRELESS | default(true) | bool
+      tags: [hardening-disable_wireless]
+
+    - name: Hardening | compilers
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.compilers
+        apply:
+          become: true
+          tags: [hardening-compilers]
+      tags: [hardening-compilers]
+
+    - name: Hardening | umask
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.umask
+        apply:
+          become: true
+          tags: [hardening-umask]
+      tags: [hardening-umask]
+
+    - name: Hardening | paths
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.paths
+        apply:
+          become: true
+          tags: [hardening-paths]
+      when: MANAGE_PATH | default(true) | bool
+      tags: [hardening-paths]
+
+    - name: Hardening | issue
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.issue
+        apply:
+          become: true
+          tags: [hardening-issue]
+      when: MANAGE_ISSUE | default(true) | bool
+      tags: [hardening-issue]
+
+    # Locks root and deletes /root/.ssh/authorized_keys.
+    - name: Hardening | lock_root
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.lock_root
+        apply:
+          become: true
+          tags: [hardening-lock_root]
+      when: DISABLE_ROOT_ACCOUNT | default(true) | bool
+      tags: [hardening-lock_root]
+
+    - name: Hardening | motd_news
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.motd_news
+        apply:
+          become: true
+          tags: [hardening-motd_news]
+      when: MANAGE_MOTDNEWS | default(true) | bool
+      tags: [hardening-motd_news]
+
+    # Before kernel_modules, which exempts usb- modules only when usbguard is installed.
+    - name: Hardening | usbguard
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.usbguard
+        apply:
+          become: true
+          tags: [hardening-usbguard]
+      tags: [hardening-usbguard]
+
+    - name: Hardening | kernel_modules
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.kernel_modules
+        apply:
+          become: true
+          tags: [hardening-kernel_modules]
+      when: MANAGE_KERNEL_MODULES | default(true) | bool
+      tags: [hardening-kernel_modules]
+
+    - name: Hardening | password_management
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.password_management
+        apply:
+          become: true
+          tags: [hardening-password_management]
+      vars:
+        manage_faillock: "{{ MANAGE_FAILLOCK | default(true) | bool }}"    # Account lockout policies
+        manage_pam: "{{ MANAGE_PAM | default(true) | bool }}"              # PAM configuration
+        manage_pwquality: "{{ MANAGE_PWQUALITY | default(true) | bool }}"  # Password quality rules
+      tags: [hardening-password_management]
+
+    # After every role that installs packages except aide, which must stay last: upgrades of
+    # systemd or base-passwd recreate the deleted accounts. The role default list applies
+    # (games, gnats, irc, list, news, sync, uucp); cloud image accounts are left to the inventory.
+    - name: Hardening | delete_users
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.delete_users
+        apply:
+          become: true
+          tags: [hardening-delete_users]
+      when: MANAGE_USERS is not defined or MANAGE_USERS | bool
+      tags: [hardening-delete_users]
+
+    # The roles do not flush their handlers. Running them here restarts SSH and the other
+    # services and regenerates the GRUB configuration and the initramfs before
+    # file_permissions and the post-run commands.
+    - name: Hardening | run the handlers notified so far
+      ansible.builtin.meta: flush_handlers
+      tags: [always]
+
+    - name: Hardening | file_permissions
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.file_permissions
+        apply:
+          become: true
+          tags: [hardening-file_permissions]
+      tags: [hardening-file_permissions]
+
+    # The aide role only adds lines to 99_aide_exclusions, so an entry removed from
+    # aide_dir_exclusions would stay excluded. The file is written here with exactly the
+    # entries the role gets, and AIDE_EXTRA_RULES (docs/inventory.md) goes to
+    # 98_aide_extra_rules. Both are in place before the role, so a first run builds the
+    # database with them; on later runs a changed rule set needs a new baseline
+    # (docs/security.md, AIDE). Debian family only: elsewhere the role writes its
+    # exclusions into aide.conf itself.
+    - name: Hardening | aide rules
+      when:
+        - MANAGE_AIDE | default(true) | bool
+        - ansible_facts.os_family == "Debian"
+      tags: [hardening-aide]
+      vars:
+        hardening_aide_exclusions: "{{
+          aide_dir_exclusions
+          | default((lookup('ansible.builtin.file', hardening_aide_defaults) | from_yaml).aide_dir_exclusions)
+          }}"
+      block:
+        - name: Hardening | aide rules | look for AIDE
+          ansible.builtin.stat:
+            path: /usr/bin/aide
+          register: hardening_aide_binary
+
+        - name: Hardening | aide rules | include directory
+          ansible.builtin.file:
+            path: /etc/aide/aide.conf.d
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
+
+        - name: Hardening | aide rules | directory exclusions
+          ansible.builtin.copy:
+            dest: /etc/aide/aide.conf.d/99_aide_exclusions
+            content: "{% for exclusion in hardening_aide_exclusions %}!{{ exclusion }}\n{% endfor %}"
+            owner: root
+            group: root
+            mode: "0640"
+            validate: "{{ 'aide --config-check --config=%s' if hardening_aide_binary.stat.exists else omit }}"
+
+        # Checked together with the distribution's configuration, which defines the groups.
+        - name: Hardening | aide rules | extra rules
+          ansible.builtin.copy:
+            dest: /etc/aide/aide.conf.d/98_aide_extra_rules
+            content: "{{ AIDE_EXTRA_RULES | join('\n') }}\n"
+            owner: root
+            group: root
+            mode: "0640"
+            validate: >-
+              {{ 'aide --config=/etc/aide/aide.conf --config-check "--after=@@include %s"'
+                 if hardening_aide_binary.stat.exists else omit }}
+          when: AIDE_EXTRA_RULES | default([]) | length > 0
+
+        - name: Hardening | aide rules | no extra rules
+          ansible.builtin.file:
+            path: /etc/aide/aide.conf.d/98_aide_extra_rules
+            state: absent
+          when: AIDE_EXTRA_RULES | default([]) | length == 0
+
+    # Last, so the database is built after every other change.
+    - name: Hardening | aide
+      ansible.builtin.include_role:
+        name: konstruktoid.hardening.aide
+        apply:
+          become: true
+          tags: [hardening-aide]
+      when: MANAGE_AIDE | default(true) | bool
+      tags: [hardening-aide]
+
+    - name: Hardening | run the remaining handlers
+      ansible.builtin.meta: flush_handlers
+      tags: [always]

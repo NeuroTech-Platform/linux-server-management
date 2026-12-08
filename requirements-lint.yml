@@ -1,13 +1,14 @@
 ---
 # CI helper: ansible-lint runs ansible syntax-check and must be able to resolve
-# external roles used by playbooks in testing/.
+# the collections and the external roles used by the playbooks.
 #
 # The ansible/ansible-lint GitHub Action can install dependencies from a single
-# requirements file via its `requirements_file` input.
+# requirements file via its `requirements_file` input. ansible-lint itself runs
+# offline (see .ansible-lint) and installs nothing.
 #
 # This file combines the collections from requirements.yml and the roles from
 # testing/requirements.yml. Renovate scans all three files (see renovate.json),
-# so a version bump updates them together in one PR — no manual syncing needed.
+# so a version bump updates them together in one PR.
 collections:
   - name: ansible.posix
     version: 2.2.0
@@ -21,12 +22,12 @@ collections:
     version: 13.1.0
     source: https://github.com/ansible-collections/community.general.git
     type: git
+  - name: konstruktoid.hardening
+    version: 62e6dccf2c180e218523a7806048c7d0c43c1014  # v0.6.1
+    source: https://github.com/konstruktoid/ansible-collection-hardening.git
+    type: git
 
 roles:
-  - name: konstruktoid.hardening
-    version: 'v4.6.0'
-    src: https://github.com/konstruktoid/ansible-role-hardening.git
-    scm: git
   - name: konstruktoid.docker_rootless
     version: 'v1.23.0'
     src: https://github.com/konstruktoid/ansible-role-docker-rootless.git

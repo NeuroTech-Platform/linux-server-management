@@ -1,11 +1,13 @@
 ---
-- name: Include the konstruktoid.hardening role
+- name: Apply the konstruktoid.hardening collection as setup-playbook.yml does
   hosts: all
   any_errors_fatal: true
+  force_handlers: true
+  vars_files:
+    - vars.yml
   vars:
     # Keep CI/Vagrant tests deterministic and avoid disk-space failures during initramfs/kernel upgrades.
     system_upgrade: false
   tasks:
-    - name: Include role
-      ansible.builtin.import_role:
-        name: konstruktoid.hardening
+    - name: Apply CIS-based system hardening via konstruktoid.hardening
+      ansible.builtin.import_tasks: ../tasks/hardening.yml

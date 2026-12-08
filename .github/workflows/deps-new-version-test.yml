@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - "setup-playbook.yml"
+      - "tasks/**"
       - "roles/**"
       - "inventories/**"
       - "templates/**"
@@ -88,7 +89,9 @@ jobs:
       - name: Install requirements for Python and Ansible
         run: |
           pip install -r requirements.txt
-          ansible-galaxy install -r requirements.yml
+          # --force: konstruktoid.hardening is pinned by git commit, and ansible-galaxy cannot
+          # compare a commit with an installed version.
+          ansible-galaxy install --force -r requirements.yml
           ansible-galaxy install --no-deps -r testing/requirements.yml
 
       - name: Select role test playbook and AIDE coverage
@@ -138,12 +141,11 @@ jobs:
   update-version-in-playbook:
     needs: vagrant-test-new-deps-version  # This job runs after vagrant-test-new-deps-version succeeds
     runs-on: ubuntu-latest
+    # konstruktoid.hardening is pinned by commit in requirements.yml, and Renovate updates
+    # commit and tag together there. Only the docker_rootless role still gets its commit here.
     if: |
       success() &&
-      (
-        contains(github.event.pull_request.title, 'dependency konstruktoid.hardening') ||
-        contains(github.event.pull_request.title, 'dependency konstruktoid.docker_rootless')
-      )
+      contains(github.event.pull_request.title, 'dependency konstruktoid.docker_rootless')
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -165,15 +167,8 @@ jobs:
       - name: Resolve role tag to commit SHA
         run: |
           set -euo pipefail
-          TITLE="${{ github.event.pull_request.title }}"
-
-          if echo "$TITLE" | grep -qi "dependency konstruktoid.docker_rootless"; then
-            ROLE_REPO_URL="https://github.com/konstruktoid/ansible-role-docker-rootless.git"
-            TARGET_FILE="install-docker-rootless.yml"
-          else
-            ROLE_REPO_URL="https://github.com/konstruktoid/ansible-role-hardening.git"
-            TARGET_FILE="setup-playbook.yml"
-          fi
+          ROLE_REPO_URL="https://github.com/konstruktoid/ansible-role-docker-rootless.git"
+          TARGET_FILE="install-docker-rootless.yml"
 
           TAG="${{ env.VERSION }}"
           SHA="$(git ls-remote "$ROLE_REPO_URL" "refs/tags/$TAG^{}" | awk '{print $1}' | head -n 1 || true)"
@@ -206,8 +201,8 @@ jobs:
           p = pathlib.Path(target)
           lines = p.read_text().splitlines(True)
 
-          repo_re = re.compile(rf"^\\s*repo:\\s*{re.escape(repo)}\\s*$")
-          version_re = re.compile(r"^(\\s*)version:\\s*.*$")
+          repo_re = re.compile(rf"^\s*repo:\s*{re.escape(repo)}\s*$")
+          version_re = re.compile(r"^(\s*)version:\s*.*$")
 
           out = []
           i = 0
@@ -223,7 +218,7 @@ jobs:
               if j >= len(lines):
                 raise SystemExit(f"Found repo line for {repo} but no subsequent version line in {target}")
               indent = version_re.match(lines[j]).group(1)
-              out.append(f"{indent}version: '{sha}'  # {tag}\\n")
+              out.append(f"{indent}version: '{sha}'  # {tag}\n")
               updated = True
               out.extend(lines[j + 1 :])
               break
@@ -239,14 +234,8 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions@users.noreply.github.com"
-          TITLE="${{ github.event.pull_request.title }}"
-          if echo "$TITLE" | grep -qi "dependency konstruktoid.docker_rootless"; then
-            git add install-docker-rootless.yml
-            git commit -m "Update konstruktoid.docker_rootless version in use to version ${{ env.VERSION }}"
-          else
-            git add setup-playbook.yml
-            git commit -m "Update konstruktoid.hardening version in use to version ${{ env.VERSION }}"
-          fi
+          git add install-docker-rootless.yml
+          git commit -m "Update konstruktoid.docker_rootless version in use to version ${{ env.VERSION }}"
           git push
 
       - name: Check for unauthorized file modifications due to being on public workers with write access to repo
@@ -255,7 +244,7 @@ jobs:
           echo "Changed files:"
           echo "$CHANGES"
           # Check if there are any changes that are NOT allowed.
-          if echo "$CHANGES" | grep -vqE '^(setup-playbook\.yml|install-docker-rootless\.yml)$'; then
+          if echo "$CHANGES" | grep -vqE '^install-docker-rootless\.yml$'; then
             echo "PR contains unauthorized file modifications."
             exit 1  # Fail the action if unauthorized changes are detected
           else

@@ -18,12 +18,10 @@ UFW_OUTGOING_TRAFFIC:
   - 853
   - 465
 DISABLE_WIRELESS: true
-REBOOT_UBUNTU: true
 SSHD_ADMIN_NET:
   - 0.0.0.0/0 # ssh can be made from a public IP
 SSHD_LOGIN_GRACE_TIME: 60
 SSHD_MAX_AUTH_TRIES: 5
-SUID_SGID_PERMISSIONS: true
 AUTO_UPDATES_OPTIONS:
   enabled: true
   only_security: true

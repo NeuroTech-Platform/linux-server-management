@@ -44,7 +44,9 @@ jobs:
         run: |
           set -euxo pipefail
           . .venv/bin/activate
-          ansible-galaxy install -r requirements.yml
+          # --force: konstruktoid.hardening is pinned by git commit, and ansible-galaxy cannot
+          # compare a commit with an installed version.
+          ansible-galaxy install --force -r requirements.yml
           ansible-galaxy install --no-deps -r testing/requirements.yml
 
       - name: Run Vagrant integration test (${{ matrix.box }}, ARM64)

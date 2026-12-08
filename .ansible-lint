@@ -1,5 +1,10 @@
 ---
 profile: production
+# Do not install requirements.yml before linting. konstruktoid.hardening is pinned by
+# git commit, and a second install over an existing copy fails without --force. CI
+# installs requirements-lint.yml first; locally, run
+# ansible-galaxy collection install --force -r requirements.yml
+offline: true
 exclude_paths:
   - .git/
   - .github/

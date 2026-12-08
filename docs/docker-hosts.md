@@ -18,7 +18,7 @@ Create or update your host vars file (e.g.
 ```yaml
 ---
 # Host-specific configuration for Docker hosts
-# Based on configuration for submariner-remote-node-testing
+# Example configuration for a rootless Docker host
 
 # === USER MANAGEMENT ===
 MANAGE_USERS: true
@@ -62,12 +62,12 @@ UFW_OUTGOING_TRAFFIC:
 
 # === SYSTEM UPDATES ===
 AUTO_UPDATES_OPTIONS:
-  enabled: true
+  enabled: true # false skips the automatic_updates role
   only_security: true
   reboot: true
   reboot_from_time: "02:00"
   reboot_time_margin_mins: 20
-  custom_origins: '' # here you may add what you need
+  custom_origins: [] # list of origins to add, if you need any
 
 # === SECURITY HARDENING ===
 DISABLE_WIRELESS: true
@@ -197,29 +197,34 @@ ls -la /home/dockeruser/.config/systemd/user/
 
 ## Advanced: Kubernetes with Docker
 
-If running Kubernetes (like microk8s) on the same host, you'll need additional firewall rules:
+If running Kubernetes (like microk8s) on the same host, you'll need additional firewall rules. Put them in `PRE_RUN_EXTRA_COMMANDS`, which runs before the ufw role: that role applies default deny in and out on every run, and rules added by `POST_RUN_EXTRA_COMMANDS` arrive only when all hardening roles have finished, many minutes later. Give every rule the comment `ansible managed`; the ufw role deletes any rule without it on each run. The block runs before any role installs ufw, and bash runs it without stopping at a failed command, so start it with `set -euo pipefail` and install ufw if the host does not ship it (Debian).
 
 ```yaml
-POST_RUN_EXTRA_COMMANDS: |
+PRE_RUN_EXTRA_COMMANDS: |
+  set -euo pipefail
+  command -v ufw >/dev/null 2>&1 || { apt-get update && apt-get install -y --no-install-recommends ufw; }
+
   # Kubernetes networking
-  ufw allow in on cni0
-  ufw allow in on flannel.1
-  ufw allow in on cali+
-  ufw allow in on vxlan.calico
+  ufw allow in on cni0 comment 'ansible managed'
+  ufw allow in on flannel.1 comment 'ansible managed'
+  ufw allow in on cali+ comment 'ansible managed'
+  ufw allow in on vxlan.calico comment 'ansible managed'
 
   # Kubernetes API
-  ufw allow 6443/tcp
-  ufw allow 16443/tcp
+  ufw allow 6443/tcp comment 'ansible managed'
+  ufw allow 16443/tcp comment 'ansible managed'
 
   # Kubernetes pod networking
-  ufw route allow in on cali+ out on vxlan.calico
-  ufw route allow in on vxlan.calico out on cali+
+  ufw route allow in on cali+ out on vxlan.calico comment 'ansible managed'
+  ufw route allow in on vxlan.calico out on cali+ comment 'ansible managed'
 ```
+
+Outgoing traffic is denied by default as well, so the host's own traffic to the pods needs `ufw allow out` rules (pod interfaces, pod CIDR). After the run, `journalctl -k | grep 'UFW BLOCK'` lists what is still dropped.
 
 ## References
 
 - [Docker Rootless Mode Documentation](https://docs.docker.com/engine/security/rootless/)
-- [konstruktoid.hardening Role](https://github.com/konstruktoid/ansible-role-hardening)
+- [konstruktoid.hardening collection](https://github.com/konstruktoid/ansible-collection-hardening)
 - [konstruktoid.docker_rootless Role](https://github.com/konstruktoid/ansible-role-docker-rootless)
 - [CIS Docker Benchmark](https://www.cisecurity.org/benchmark/docker)
 - [AppArmor Documentation](https://gitlab.com/apparmor/apparmor/-/wikis/Documentation)

@@ -76,11 +76,11 @@ brew install hashicorp/tap/hashicorp-vagrant
    pip install -r requirements.txt
    ```
 
-3. **Install Ansible dependencies** (collections; the playbook also pulls the
-   hardening role automatically at runtime):
+3. **Install Ansible dependencies** (the collections of `requirements.yml`, including `konstruktoid.hardening`):
    ```bash
-   ansible-galaxy install -r requirements.yml
+   ansible-galaxy collection install --force -r requirements.yml
    ```
+   `konstruktoid.hardening` is pinned by git commit so that the installed code is the code in git. `ansible-galaxy` cannot compare a commit with an installed version, so a re-install without `--force` fails with `Non integer values in LooseVersion`. `setup-playbook.yml` checks before every run that the installed version matches the pin.
 
 > The `.venv` must be active (`source .venv/bin/activate`) whenever you run
 > `ansible`, `ansible-playbook`, or `ansible-galaxy`. On macOS use `pip` /
@@ -91,7 +91,7 @@ brew install hashicorp/tap/hashicorp-vagrant
 ### setup-playbook.yml
 Main system setup playbook that includes:
 - User management and SSH key configuration
-- CIS-based system hardening via https://github.com/konstruktoid/ansible-role-hardening and cusomizable
+- CIS-based system hardening with the roles of https://github.com/konstruktoid/ansible-collection-hardening (`tasks/hardening.yml`), customizable per role: `MANAGE_*` switches skip single roles (see `docs/inventory.md`), and `--tags hardening-<role>` runs one role, for example `--tags hardening-ssh`
 - Essential package installation
 
 ### install-docker-rootless.yml
@@ -120,6 +120,7 @@ Manages user accounts with the following features:
 - `UFW_OUTGOING_TRAFFIC`: List of allowed outbound traffic rules
 - `AUTO_UPDATES_OPTIONS`: Automatic-updates policy; its `reboot` key (bool) is required by pre-flight
 - `SSHD_ADMIN_NET`: List of networks allowed for SSH admin access
+- `LOGIND_HARDENING`: systemd-logind settings (required unless `MANAGE_LOGIND: false`)
 
 **Example Configuration**:
 ```yaml
@@ -133,11 +134,11 @@ ENABLE_2FA: true  # Enforce TOTP-based 2FA for SSH login
 AUDITD_ACTION_MAIL_ACCT: "security@example.com"
 MANAGE_UFW: true
 UFW_OUTGOING_TRAFFIC:
-  - "80/tcp"    # HTTP
-  - "443/tcp"   # HTTPS
-  - "53"        # DNS
+  - { port: 80, proto: tcp }    # HTTP
+  - { port: 443, proto: tcp }   # HTTPS
+  - 53                          # DNS, TCP and UDP
 AUTO_UPDATES_OPTIONS:
-  enabled: true
+  enabled: true              # false skips the automatic_updates role
   only_security: true
   reboot: false              # required by pre-flight (must be a boolean)
   reboot_from_time: "02:00"
@@ -145,6 +146,12 @@ AUTO_UPDATES_OPTIONS:
 SSHD_ADMIN_NET:
   - "192.168.1.0/24"
   - "10.0.0.0/8"
+LOGIND_HARDENING:
+  killuserprocesses: true
+  killexcludeusers: ["root"]
+  idleaction: lock
+  idleactionsec: 15min
+  removeipc: true
 
 # Disable client-side DNSSEC if your network breaks resolution after hardening
 # (see Troubleshooting). Validation still happens at the upstream resolvers.
@@ -181,8 +188,8 @@ Define your host/group variables under `inventories/<your-env>/host_vars/` and
 `setup-playbook.yml` runs a pre-flight check and **fails immediately** unless all
 of these are defined for the target host: `SSH_USERLIST`,
 `AUDITD_ACTION_MAIL_ACCT`, `MANAGE_UFW`, `UFW_OUTGOING_TRAFFIC`,
-`AUTO_UPDATES_OPTIONS.reboot`, `SSHD_ADMIN_NET`, and `ENABLE_2FA` (required even
-when `false`). Define every one of them for each host you target.
+`AUTO_UPDATES_OPTIONS.reboot`, `SSHD_ADMIN_NET`, `ENABLE_2FA` (required even
+when `false`) and `LOGIND_HARDENING` (unless `MANAGE_LOGIND: false`). Define every one of them for each host you target.
 
 ### 3. Provision a brand-new server (first run, as `root`)
 
@@ -211,6 +218,8 @@ ansible-playbook -i inventories/<your-env>/inventory \
 
 This creates the users in `SSH_USERLIST`, applies CIS hardening, and locks down
 SSH. New users are forced to change their password on first login.
+
+The `lock_root` role also deletes `/root/.ssh/authorized_keys`. The run itself continues on its open connection, but the root key no longer logs in afterwards.
 
 > If `root` only accepts a password (not your key), copy your key up first with
 > `ssh-copy-id root@<server-ip>`, or add `--ask-pass` (requires `sshpass`).
@@ -244,7 +253,7 @@ python3 -m venv .venv
 pip install -r requirements.txt
 
 # Install Ansible dependencies used by the test playbooks
-ansible-galaxy install -r requirements.yml
+ansible-galaxy collection install --force -r requirements.yml
 ansible-galaxy install --no-deps -r testing/requirements.yml
 
 # Pick the playbook to run via the Vagrant Ansible provisioner.
@@ -280,7 +289,7 @@ GitHub Actions runs a few gates:
 - **Lint**: ansible-lint/syntax checks against repository playbooks.
 - **Integration (Vagrant)**: provisions one or more VMs and runs the playbooks end-to-end (VirtualBox-based).
 - **Integration (Vagrant, ARM64)**: same as above, but runs on a self-hosted `macOS` `ARM64` runner (VirtualBox on Apple Silicon).
-- **Deps: new role version testing**: for dependency update PRs, runs Vagrant with a role-focused test playbook before auto-updating the pinned SHA in the top-level playbook.
+- **Deps: new role version testing**: for dependency update PRs, runs Vagrant with the test playbook of the updated dependency. Renovate updates commit and tag of `konstruktoid.hardening` in `requirements.yml` and `requirements-lint.yml` itself; for `konstruktoid.docker_rootless` the workflow then writes the commit of the new tag into `install-docker-rootless.yml`.
 
 The Docker rootless integration test is intentionally end-to-end: it assumes the baseline hardening was applied first.
 
@@ -291,7 +300,7 @@ The Docker rootless integration test is intentionally end-to-end: it assumes the
   To verify: run `docker info | grep -i cgroup` as the rootless Docker user.
   If you need cgroup enforcement in rootless mode and your system supports it, remove that override and restart the user service (`systemctl --user restart docker`). For example arm64 Ubuntu 26.04.
 
-- **systemd-resolved DNSSEC**: the hardening role defaults to `DNSSEC=allow-downgrade`.
+- **systemd-resolved DNSSEC**: the `resolvedconf` role defaults to `DNSSEC=allow-downgrade`.
   On networks where upstream answers fail validation (`no-signature`, common with
   CDN/CNAME-backed mirrors such as `deb.debian.org`), this breaks DNS and `apt`
   partway through a run. Override per host/group with `DNSSEC: false` — see the
@@ -336,7 +345,7 @@ ansible-playbook -i inventory playbook.yml --ask-vault-pass
   from the Installation section: `python3 -m venv .venv && source .venv/bin/activate`.
 
 **DNS / `apt` breaks midway through hardening (`Temporary failure resolving ...`)**
-- The hardening role configures `systemd-resolved` with `DNSSEC=allow-downgrade`,
+- The `resolvedconf` role configures `systemd-resolved` with `DNSSEC=allow-downgrade`,
   which on some networks rejects valid answers (`DNSSEC validation failed:
   no-signature`) and breaks all name resolution — failing later `apt` tasks.
 - Diagnose on the host: `resolvectl query deb.debian.org` (look for a DNSSEC error)
@@ -347,7 +356,18 @@ ansible-playbook -i inventory playbook.yml --ask-vault-pass
   the channel is protected by DNS-over-TLS, so this is a safe, common posture.
 
 **Ansible Galaxy Dependencies**
-Run `ansible-galaxy install -r requirements.yml --force` to update roles
+Run `ansible-galaxy collection install --force -r requirements.yml` after every change of `requirements.yml`. The pre-flight check of `setup-playbook.yml` fails while the installed `konstruktoid.hardening` differs from the pinned version.
+
+**Hosts hardened by the konstruktoid.hardening role (v4.x)**
+The collection does not remove what the role left behind. Check each item on such a host and remove it once:
+- `/etc/apt/apt.conf.d/98-hardening-ubuntu` (the collection writes `99-hardening`)
+- the role's block in `/etc/tmpfiles.d/systemd.conf` (the collection writes `99-journald.conf`)
+- the role's logrotate line in `/etc/cron.daily/logrotate` (the collection adds a `daily-logrotate` timer)
+- `/lib/systemd/system/aidecheck.service` and `aidecheck.timer` (the collection installs its own in `/etc/systemd/system`)
+- `/etc/ansible/facts.d/sshkeys.fact`
+- `rkhunter` (`apt-get purge rkhunter`), which no collection role manages
+- `network-manager`, if nothing on the host uses it (the role installed it to switch off wireless)
+- `/etc/modprobe.d/blacklist-blocked.conf`, which the `kernel_modules` role only appends to: delete it and run `--tags hardening-kernel_modules` to write it again from the current lists
 
 
 ### Getting Help

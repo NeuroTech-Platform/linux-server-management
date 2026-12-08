@@ -4,10 +4,10 @@ An Ansible role for automated user account management with SSH key configuration
 
 ## Integration with Security Hardening
 
-This role is designed to work seamlessly with security hardening roles like [konstruktoid.hardening](https://github.com/konstruktoid/ansible-role-hardening). The recommended workflow is:
+This role is designed to work seamlessly with security hardening roles like the [konstruktoid.hardening collection](https://github.com/konstruktoid/ansible-collection-hardening). The recommended workflow is:
 
 1. **First**: Use `users_add` to create user accounts with SSH keys and sudo permissions
-2. **Second**: Apply `konstruktoid.hardening` to implement CIS-based security hardening
+2. **Second**: Apply the `konstruktoid.hardening` roles to implement CIS-based security hardening (`setup-playbook.yml` includes them through `tasks/hardening.yml`)
 
 ```yaml
 # Recommended integration pattern
@@ -17,12 +17,11 @@ This role is designed to work seamlessly with security hardening roles like [kon
   vars:
     users_add_userlist: "{{ SSH_USERLIST }}"
 
+# tasks/hardening.yml includes the konstruktoid.hardening roles with AllowUsers and
+# AllowGroups set to the created users (the ssh role default AllowGroups sudo would
+# lock them out) and the explicit SSH algorithm lists.
 - name: Apply security hardening
-  include_role:
-    name: konstruktoid.hardening
-  vars:
-    manage_users: true  # Enables SSH security policies for created users
-    sshd_allow_users: "{{ SSH_USERLIST | map(attribute='username') | list }}"
+  ansible.builtin.import_tasks: tasks/hardening.yml
 ```
 
 This separation follows the single responsibility principle: `users_add` handles user lifecycle management while hardening roles handle security policies.
