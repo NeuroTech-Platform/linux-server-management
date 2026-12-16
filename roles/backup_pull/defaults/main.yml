@@ -1,0 +1,42 @@
+---
+# Directory with one subdirectory per job, <base_dir>/<job>. Its files change at every pull, so
+# AIDE must leave it out (aide_dir_exclusions, see README.md).
+backup_pull_base_dir: /srv/backup
+
+# Optional block device for backup_pull_base_dir, best by a stable name (/dev/disk/by-id/...).
+# The role makes a filesystem only on a device that has none, and mounts it with nodev, nosuid
+# and noexec.
+backup_pull_device: ""
+backup_pull_device_fstype: ext4
+
+# The pull jobs. The keys of a job are in README.md.
+backup_pull_jobs: []
+
+# Single-file executables that the jobs run, by name, for example kubectl:
+#   kubectl:
+#     url: https://dl.k8s.io/release/v1.37.0/bin/linux/{arch}/kubectl
+#     sha256: {amd64: <sha256>, arm64: <sha256>}
+# {arch} is amd64 or arm64; sha256 is one value or one per architecture. The control machine
+# downloads them and checks the sha256; they go to /usr/local/lib/backup-pull/bin.
+backup_pull_tools: {}
+
+# Webhook of a Teams Workflows channel for the alerts. Empty: the problems are only logged.
+backup_pull_alert_webhook: ""
+# Name of the host in the alerts.
+backup_pull_alert_source: "{{ inventory_hostname }}"
+
+# The hourly check reports the filesystem of backup_pull_base_dir above this use, in percent.
+backup_pull_disk_alert_percent: 85
+
+# Run the check_command of each job at the end of the role.
+backup_pull_run_checks: true
+
+# Values of a job that it does not set. -I: no Python variables or user site from the
+# environment; -u: unbuffered output, so the journal keeps the order and times of the lines.
+backup_pull_job_defaults:
+  interpreter: /usr/bin/python3 -I -u
+  environment: {}
+  on_calendar: daily
+  randomized_delay: 10min
+  timeout: 6h
+  max_age_hours: 48

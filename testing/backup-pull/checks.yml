@@ -1,0 +1,242 @@
+---
+# Checks of test-backup-pull.yml, after install-backup-pull.yml installed the jobs alpha (works)
+# and beta (fails). The stub webhook writes each message it gets to
+# /var/lib/backup-pull-test/webhook.jsonl.
+
+- name: Create the directories of the test
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    mode: "0700"
+  loop:
+    - { path: /usr/local/lib/backup-pull-test, owner: root }
+    - { path: /var/lib/backup-pull-test, owner: root }
+    # Owned by the user of alpha but outside its target: the sandbox must refuse writes.
+    - { path: /var/lib/backup-pull-stub-outside, owner: backup-pull-alpha }
+
+- name: Install the stub webhook
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/backup-pull/webhook-stub.py"
+    dest: /usr/local/lib/backup-pull-test/webhook-stub.py
+    mode: "0755"
+
+- name: Stop a stub webhook left by an earlier run
+  ansible.builtin.systemd_service:
+    name: backup-pull-test-webhook.service
+    state: stopped
+  failed_when: false
+
+- name: Remove the messages of an earlier run
+  ansible.builtin.file:
+    path: /var/lib/backup-pull-test/webhook.jsonl
+    state: absent
+
+- name: Start the stub webhook
+  ansible.builtin.command:
+    argv:
+      - systemd-run
+      - --unit=backup-pull-test-webhook
+      - --collect
+      - /usr/bin/python3
+      - /usr/local/lib/backup-pull-test/webhook-stub.py
+      - 127.0.0.1
+      - "8099"
+      - /var/lib/backup-pull-test/webhook.jsonl
+  changed_when: true
+
+- name: Wait for the stub webhook
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: 8099
+    timeout: 30
+
+# --- alpha: runs in its sandbox and records its success -------------------------------------
+
+- name: Run alpha
+  ansible.builtin.systemd_service:
+    name: backup-pull-alpha.service
+    state: started
+
+- name: Read what alpha wrote
+  ansible.builtin.slurp:
+    src: /srv/backup/alpha/pulled.txt
+  register: backup_pull_test_alpha
+
+- name: Look for the success of alpha
+  ansible.builtin.stat:
+    path: /var/lib/backup-pull/status/alpha.last-success
+  register: backup_pull_test_alpha_success
+
+- name: Check that alpha ran in its sandbox and recorded its success
+  ansible.builtin.assert:
+    that:
+      - "'note=scheduled' in backup_pull_test_alpha.content | b64decode"
+      - "'escaped=no' in backup_pull_test_alpha.content | b64decode"
+      - "'proc1=hidden' in backup_pull_test_alpha.content | b64decode"
+      - backup_pull_test_alpha_success.stat.exists
+    fail_msg: "{{ backup_pull_test_alpha.content | b64decode }}"
+
+- name: Check that alpha cannot read the credentials or the target of beta, nor change its program
+  ansible.builtin.command:
+    argv: "{{ ['runuser', '-u', 'backup-pull-alpha', '--'] + item }}"
+  loop:
+    - [cat, /etc/backup-pull/beta/secret.txt]
+    - [ls, /srv/backup/beta]
+    - [sh, -c, "echo >> /usr/local/lib/backup-pull/alpha/stub-pull.py"]
+  register: backup_pull_test_isolation
+  failed_when: backup_pull_test_isolation.rc == 0
+  changed_when: false
+
+- name: Run alpha with a variable, as for ACCEPT_LINEAGE
+  ansible.builtin.systemd_service:
+    name: backup-pull-alpha@by-hand.service
+    state: started
+
+- name: Read what alpha wrote with the variable
+  ansible.builtin.slurp:
+    src: /srv/backup/alpha/pulled.txt
+  register: backup_pull_test_alpha_hand
+
+- name: Check that the run with a variable set it
+  ansible.builtin.assert:
+    that:
+      - "'note=by-hand' in backup_pull_test_alpha_hand.content | b64decode"
+
+# --- beta: fails, and the failure reaches the webhook with its log ---------------------------
+
+# systemctl, not the systemd module: the test needs the failure of the run.
+- name: Run beta, which fails
+  ansible.builtin.command: systemctl start backup-pull-beta.service  # noqa: command-instead-of-module
+  register: backup_pull_test_beta
+  failed_when: backup_pull_test_beta.rc == 0
+  changed_when: true
+
+- name: Wait for the failure message of beta
+  ansible.builtin.command: cat /var/lib/backup-pull-test/webhook.jsonl
+  register: backup_pull_test_messages
+  until: "'backup-pull-beta.service failed' in backup_pull_test_messages.stdout"
+  retries: 15
+  delay: 2
+  changed_when: false
+
+- name: Check that the failure message holds the log of the run
+  ansible.builtin.assert:
+    that:
+      - "'stub pull fails on purpose' in backup_pull_test_messages.stdout"
+    fail_msg: "{{ backup_pull_test_messages.stdout }}"
+
+# --- stale job: reported by the hourly check, resolved by the next success --------------------
+
+- name: Make alpha stale
+  ansible.builtin.command: touch -d '3 days ago' /var/lib/backup-pull/status/alpha.last-success
+  changed_when: true
+
+- name: Run the check, which reports alpha
+  ansible.builtin.command: systemctl start backup-pull-check.service  # noqa: command-instead-of-module
+  register: backup_pull_test_check
+  failed_when: backup_pull_test_check.rc == 0
+  changed_when: false
+
+- name: Wait for the stale message of alpha
+  ansible.builtin.command: cat /var/lib/backup-pull-test/webhook.jsonl
+  register: backup_pull_test_messages
+  until: "'the job alpha has not succeeded for' in backup_pull_test_messages.stdout"
+  retries: 10
+  delay: 2
+  changed_when: false
+
+- name: Run alpha again
+  ansible.builtin.systemd_service:
+    name: backup-pull-alpha.service
+    state: started
+
+- name: Wait for the resolved message of alpha
+  ansible.builtin.command: cat /var/lib/backup-pull-test/webhook.jsonl
+  register: backup_pull_test_messages
+  until: "'Resolved: the job alpha has not succeeded for' in backup_pull_test_messages.stdout"
+  retries: 10
+  delay: 2
+  changed_when: false
+
+- name: Run the check, which passes again
+  ansible.builtin.systemd_service:
+    name: backup-pull-check.service
+    state: started
+
+# --- full disk: a limit below the current use ------------------------------------------------
+
+- name: Lower the disk limit to 1%
+  ansible.builtin.replace:
+    path: /etc/backup-pull/status.json
+    regexp: '"disk_alert_percent": 99'
+    replace: '"disk_alert_percent": 1'
+
+- name: Run the check, which reports the disk
+  ansible.builtin.command: systemctl start backup-pull-check.service  # noqa: command-instead-of-module
+  register: backup_pull_test_check
+  failed_when: backup_pull_test_check.rc == 0
+  changed_when: false
+
+- name: Set the disk limit back to 99%
+  ansible.builtin.replace:
+    path: /etc/backup-pull/status.json
+    regexp: '"disk_alert_percent": 1'
+    replace: '"disk_alert_percent": 99'
+
+- name: Run the check, which passes again
+  ansible.builtin.systemd_service:
+    name: backup-pull-check.service
+    state: started
+
+- name: Send a test message
+  ansible.builtin.command: /usr/local/lib/backup-pull/backup-pull-status test
+  changed_when: false
+
+- name: Read the messages
+  ansible.builtin.command: cat /var/lib/backup-pull-test/webhook.jsonl
+  register: backup_pull_test_messages
+  changed_when: false
+
+- name: Check the disk messages and the test message
+  ansible.builtin.assert:
+    that:
+      - "'full (limit 1%)' in backup_pull_test_messages.stdout"
+      - "'Resolved: the filesystem of /srv/backup' in backup_pull_test_messages.stdout"
+      - "'test message of the backup pull alerts' in backup_pull_test_messages.stdout"
+    fail_msg: "{{ backup_pull_test_messages.stdout }}"
+
+# --- tools, and a removed job ---------------------------------------------------------------
+
+- name: Run kubectl from the private path
+  ansible.builtin.command: /usr/local/lib/backup-pull/bin/kubectl version --client
+  changed_when: false
+
+- name: Install again without beta
+  ansible.builtin.include_role:
+    name: backup_pull
+  vars:
+    backup_pull_jobs: "{{ BACKUP_PULL_JOBS | rejectattr('name', 'equalto', 'beta') | list }}"
+    backup_pull_tools: "{{ BACKUP_PULL_TOOLS }}"
+    backup_pull_alert_webhook: "{{ BACKUP_PULL_ALERT_WEBHOOK }}"
+    backup_pull_disk_alert_percent: "{{ BACKUP_PULL_DISK_ALERT_PERCENT }}"
+
+- name: Look for what beta left
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - /etc/systemd/system/backup-pull-beta.timer
+    - /etc/systemd/system/backup-pull-beta.service
+    - /etc/backup-pull/beta
+    - /srv/backup/beta
+  register: backup_pull_test_beta_left
+
+- name: Check that the units and credentials of beta are gone, its data kept
+  ansible.builtin.assert:
+    that:
+      - backup_pull_test_beta_left.results | map(attribute='stat.exists') | list == [false, false, false, true]
+
+- name: Stop the stub webhook
+  ansible.builtin.systemd_service:
+    name: backup-pull-test-webhook.service
+    state: stopped

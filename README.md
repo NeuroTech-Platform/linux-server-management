@@ -9,6 +9,7 @@ This repository provides a collection of Ansible playbooks and roles designed to
 - **User Management**: Automated user account creation with SSH key management and sudo configuration
 - **Two-Factor Authentication**: TOTP-based 2FA (Aegis, Google Authenticator, Authy, Bitwarden, etc...) for SSH login
 - **Docker Installation**: Rootless Docker setup for enhanced security
+- **Backup Pulls**: Scheduled jobs that pull backups onto a host, each in its own systemd sandbox, with Teams alerts
 - **Multi-Environment Support**: Organized inventory structure for different environments
 - **Testing Framework**: Vagrant-based testing for playbook validation
 - **Security-First Approach**: Best practices for secure server management
@@ -100,7 +101,16 @@ Installs Docker in rootless mode for enhanced security via https://github.com/ko
 - Sets up user namespaces
 - Enables Docker service for non-root users
 
+### install-backup-pull.yml
+Installs scheduled jobs that pull backups from other systems onto a host set up with `setup-playbook.yml`, for example an off-site copy of the encrypted Elasticsearch snapshots of a Kubernetes cluster (`docs/backup-pull.md`):
+- One system user, credentials, target directory and systemd timer per job, in a systemd sandbox
+- Scripts and tools downloaded on the control machine and checked by sha256
+- Teams alerts for a failed run, a job without success for too long, and a full backup disk
+
 ## Available Roles
+
+### backup_pull
+Scheduled backup pull jobs, used by `install-backup-pull.yml`. Variables, installed files and operations: `roles/backup_pull/README.md`.
 
 ### users_add
 Manages user accounts with the following features:
@@ -262,6 +272,7 @@ export TEST_PLAYBOOK=testing/e2e-hardened-then-install-docker-rootless.yml
 # Other useful options:
 # export TEST_PLAYBOOK=testing/test-new-version-hardening.yml
 # export TEST_PLAYBOOK=testing/test-new-version-docker-rootless.yml
+# export TEST_PLAYBOOK=testing/test-backup-pull.yml
 
 # Start and provision test VMs (Debian 13, Ubuntu 26.04)
 PATH="$PWD/.venv/bin:$PATH" vagrant up
@@ -288,6 +299,7 @@ GitHub Actions runs a few gates:
 
 - **Lint**: ansible-lint/syntax checks against repository playbooks.
 - **Integration (Vagrant)**: provisions one or more VMs and runs the playbooks end-to-end (VirtualBox-based).
+- **Integration: backup pull (Vagrant)**: hardens a VM, installs two stub jobs with `install-backup-pull.yml`, and checks the sandbox, the separation of the jobs and the alerts (`testing/test-backup-pull.yml`).
 - **Integration (Vagrant, ARM64)**: same as above, but runs on a self-hosted `macOS` `ARM64` runner (VirtualBox on Apple Silicon).
 - **Deps: new role version testing**: for dependency update PRs, runs Vagrant with the test playbook of the updated dependency. Renovate updates commit and tag of `konstruktoid.hardening` in `requirements.yml` and `requirements-lint.yml` itself; for `konstruktoid.docker_rootless` the workflow then writes the commit of the new tag into `install-docker-rootless.yml`.
 

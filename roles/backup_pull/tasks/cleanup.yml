@@ -1,0 +1,35 @@
+---
+# A job removed from backup_pull_jobs: its timer stops, its units and credentials go. Its user
+# and its target directory stay, with the data; delete them by hand (README.md).
+
+- name: Find the timers of the jobs
+  ansible.builtin.find:
+    paths: /etc/systemd/system
+    patterns: "backup-pull-*.timer"
+  register: backup_pull_timer_files
+
+- name: Name the removed jobs
+  ansible.builtin.set_fact:
+    backup_pull_removed_jobs: >-
+      {{ backup_pull_timer_files.files | map(attribute='path') | map('basename')
+         | map('replace', 'backup-pull-', '', 1) | map('replace', '.timer', '')
+         | reject('in', ['check'] + (backup_pull_jobs | map(attribute='name') | list)) | list }}
+
+- name: Stop the timers of removed jobs
+  ansible.builtin.systemd_service:
+    name: "backup-pull-{{ item }}.timer"
+    enabled: false
+    state: stopped
+  loop: "{{ backup_pull_removed_jobs }}"
+
+- name: Remove the units and credentials of removed jobs
+  ansible.builtin.file:
+    path: "{{ item[0] }}{{ item[1] }}{{ item[2] }}"
+    state: absent
+  loop: >-
+    {{ ['/etc/systemd/system/backup-pull-'] | product(backup_pull_removed_jobs, ['.timer', '.service', '@.service'])
+       | list + [backup_pull_etc_dir ~ '/'] | product(backup_pull_removed_jobs, ['']) | list
+       + [backup_pull_state_dir ~ '/status/'] | product(backup_pull_removed_jobs, ['.since', '.last-success']) | list }}
+  loop_control:
+    label: "{{ item | join }}"
+  notify: Reload systemd

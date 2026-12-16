@@ -1,0 +1,71 @@
+---
+- name: Check the list of jobs and the base directory
+  ansible.builtin.assert:
+    that:
+      - backup_pull_jobs | type_debug == "list"
+      - backup_pull_jobs | map(attribute='name') | list | unique | length == backup_pull_jobs | length
+      - backup_pull_base_dir is match('^/[A-Za-z0-9._/-]*[A-Za-z0-9._-]$')
+      - backup_pull_disk_alert_percent | int > 0
+      - backup_pull_disk_alert_percent | int <= 100
+    fail_msg: >-
+      backup_pull_jobs must be a list of jobs with unique names, backup_pull_base_dir an
+      absolute path without a trailing slash, backup_pull_disk_alert_percent between 1 and 100.
+    quiet: true
+
+# The user of a job is backup-pull-<name>: at most 32 characters.
+- name: Check each job
+  ansible.builtin.assert:
+    that:
+      - item.name is match('^[a-z0-9][a-z0-9-]{0,19}$')
+      - "['script_url', 'script_src', 'command'] | select('in', item) | list | length == 1"
+      - item.script_url is not defined or (item.script_sha256 | default('') is match('^[0-9a-f]{64}$'))
+      - item.command is not defined or item.command in backup_pull_tools
+      - item.command is not defined or item.args is defined
+      - item.interpreter | default('/usr/bin/python3') is match('^/[A-Za-z0-9/._ -]+$')
+      - item.args | default([]) | type_debug == "list"
+      - item.environment | default({}) | type_debug == "dict"
+      - item.environment | default({}) | list | reject('match', '^[A-Za-z_][A-Za-z0-9_]*$') | list | length == 0
+      - item.instance_variable is not defined or item.instance_variable is match('^[A-Za-z_][A-Za-z0-9_]*$')
+      - item.kubeconfig is not defined or (item.kubeconfig.server is defined and item.kubeconfig.token is defined)
+      - item.kubeconfig is not defined or (item.kubeconfig.ca_cert | default('') is search('-----BEGIN CERTIFICATE-----'))
+      - item.files | default([]) | rejectattr('name', 'match', '^[A-Za-z0-9][A-Za-z0-9._-]*$') | list | length == 0
+      - item.max_age_hours | default(48) | int > 0
+    fail_msg: >-
+      Job {{ item.name | default('?') }}: a name of at most 20 characters a-z, 0-9 and -;
+      exactly one of script_url (with script_sha256), script_src and command (a tool of
+      backup_pull_tools, with args); args a list; environment a mapping of variable names;
+      kubeconfig with server, token and ca_cert (PEM); files with plain names. See README.md.
+    quiet: true
+  loop: "{{ backup_pull_jobs }}"
+  loop_control:
+    label: "{{ item.name | default('?') }}"
+
+- name: Check the tools
+  ansible.builtin.assert:
+    that:
+      - item.key is match('^[a-z0-9][a-z0-9_-]*$')
+      - item.value.url is defined
+      - item.value.sha256 is defined
+      - (item.value.sha256 if item.value.sha256 is string else item.value.sha256[backup_pull_arch] | default('')) is match('^[0-9a-f]{64}$')
+    fail_msg: >-
+      Tool {{ item.key }}: a url and a sha256 for {{ backup_pull_arch }} (one value, or a
+      mapping by architecture).
+    quiet: true
+  loop: "{{ backup_pull_tools | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+
+# The aide role of tasks/hardening.yml builds its database from the distribution's rules and
+# aide_dir_exclusions. Without an exclusion, every check reports each file a pull added.
+- name: Check that AIDE leaves the backup files out
+  ansible.builtin.assert:
+    that:
+      - aide_dir_exclusions is defined
+      - aide_dir_exclusions | select('match', '^' ~ (backup_pull_base_dir | regex_escape)) | list | length > 0
+    fail_msg: >-
+      AIDE checks {{ backup_pull_base_dir }}, whose files change at every pull. Add
+      '{{ backup_pull_base_dir }}(/|\z)' to aide_dir_exclusions, after the entries of the role
+      default (docs/inventory.md, AIDE Rules), run setup-playbook.yml --tags hardening-aide,
+      then this playbook again.
+    quiet: true
+  when: MANAGE_AIDE | default(true) | bool

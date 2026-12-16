@@ -1,0 +1,252 @@
+#!/usr/bin/python3 -I
+"""Status and alerts of the backup pull jobs (roles/backup_pull of linux-server-management).
+
+  backup-pull-status succeeded <job> <unit>  after a successful run (ExecStartPost, as root)
+  backup-pull-status failed <unit>           after a failed run (OnFailure)
+  backup-pull-status check                   every hour: the age of the last success of each
+                                             job, and the use of the backup filesystem
+  backup-pull-status test                    sends a test message
+
+The configuration is /etc/backup-pull/status.json, written by the role. The state is in
+/var/lib/backup-pull/status: <job>.since (when the job was set up), <job>.last-success, and
+alerts.json with the problems sent and when. A problem is sent when it appears, again once a
+day while it lasts, and once more when it is resolved. A message that cannot be sent is sent
+at the next run. Without a webhook, the messages are only logged.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+CONFIG = Path("/etc/backup-pull/status.json")
+STATE = Path("/var/lib/backup-pull/status")
+REMIND_SECONDS = 24 * 3600
+JOURNAL_LINES = 15
+JOURNAL_CHARACTERS = 2000
+
+
+def post(url: str, message: str) -> None:
+    """A message to a Teams Workflows webhook, as an Adaptive Card (the format of the platform
+    alerts of mip-infra)."""
+    card = {
+        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+        "type": "AdaptiveCard",
+        "version": "1.4",
+        "body": [{"type": "TextBlock", "text": message, "wrap": True}],
+    }
+    attachment = {
+        "contentType": "application/vnd.microsoft.card.adaptive",
+        "content": card,
+    }
+    request = urllib.request.Request(
+        url,
+        data=json.dumps({"type": "message", "attachments": [attachment]}).encode(),
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=30):
+        pass
+
+
+class Alerts:
+    """The problems sent, in alerts.json, under a lock: the check and the units can run at the
+    same time."""
+
+    def __init__(self, config: dict):
+        self.config = config
+        self.path = STATE / "alerts.json"
+        STATE.mkdir(mode=0o700, exist_ok=True)
+        # Held until the process ends.
+        self.lock = os.open(STATE / "lock", os.O_WRONLY | os.O_CREAT, 0o600)
+        fcntl.flock(self.lock, fcntl.LOCK_EX)
+        self.sent: dict[str, dict] = (
+            json.loads(self.path.read_text()) if self.path.is_file() else {}
+        )
+        self.unsent = False
+
+    def save(self) -> None:
+        partial = self.path.with_name(self.path.name + ".partial")
+        partial.write_text(json.dumps(self.sent, indent=1, sort_keys=True) + "\n")
+        os.replace(partial, self.path)
+
+    def problem(self, key: str, text: str, now: float) -> None:
+        """Sends a problem when it is new, and again once a day."""
+        sent = self.sent.get(key)
+        if sent is not None and now - sent["at"] < REMIND_SECONDS:
+            return
+        if self.send(text if sent is None else f"Still: {text}"):
+            self.sent[key] = {"at": now, "text": text}
+
+    def resolved(self, key: str, why: str) -> None:
+        text = f"Resolved: {self.sent.get(key, {}).get('text', '')}" + (
+            f" {why}" if why else ""
+        )
+        if key in self.sent and self.send(text):
+            del self.sent[key]
+
+    def send(self, text: str) -> bool:
+        message = f"{self.config['source']}: {text}"
+        print(message)
+        url = self.config.get("webhook", "")
+        if not url:
+            return True
+        try:
+            post(url, message)
+        except (OSError, ValueError) as error:
+            print(
+                f"Cannot send to the webhook, sent at the next run: {error}",
+                file=sys.stderr,
+            )
+            self.unsent = True
+            return False
+        return True
+
+
+def journal(unit: str) -> str:
+    """The last lines that the last run of a unit logged."""
+    invocation = subprocess.run(
+        ["systemctl", "show", "--property=InvocationID", "--value", unit],
+        check=False,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    selector = (
+        [f"_SYSTEMD_INVOCATION_ID={invocation}"] if invocation else ["--unit", unit]
+    )
+    lines = subprocess.run(
+        [
+            "journalctl",
+            "--no-pager",
+            "--output=cat",
+            f"--lines={JOURNAL_LINES}",
+            *selector,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    return lines[-JOURNAL_CHARACTERS:]
+
+
+def job_of(key: str) -> str | None:
+    """The job of a problem key: stale:<job>, failed:backup-pull-<job>.service or
+    failed:backup-pull-<job>@<value>.service. None for the others (disk, check)."""
+    if key.startswith("stale:"):
+        return key[len("stale:") :]
+    if key.startswith("failed:backup-pull-"):
+        return re.split(r"[.@]", key[len("failed:backup-pull-") :], maxsplit=1)[0]
+    return None
+
+
+def disk_use(path: str) -> float:
+    """Used space in percent, as df counts it."""
+    stats = os.statvfs(path)
+    used = (stats.f_blocks - stats.f_bfree) * stats.f_frsize
+    available = stats.f_bavail * stats.f_frsize
+    return 100.0 * used / (used + available) if used + available else 0.0
+
+
+def failed(config: dict, unit: str) -> int:
+    alerts = Alerts(config)
+    lines = journal(unit)
+    text = f"{unit} failed." + (f" Its last log lines:\n{lines}" if lines else "")
+    alerts.problem(f"failed:{unit}", text, time.time())
+    alerts.save()
+    return 1 if alerts.unsent else 0
+
+
+def succeeded(config: dict, job: str, unit: str) -> int:
+    """Records the success; never fails the job for an alert that cannot be sent."""
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    (STATE / f"{job}.last-success").write_text(f"{int(time.time())}\n")
+    alerts = Alerts(config)
+    units = (f"failed:backup-pull-{job}.", f"failed:backup-pull-{job}@")
+    for key in sorted(alerts.sent):
+        if key == f"stale:{job}" or key.startswith(units):
+            alerts.resolved(key, f"{unit} succeeded.")
+    alerts.save()
+    return 0
+
+
+def check(config: dict) -> int:
+    now = time.time()
+    alerts = Alerts(config)
+    problems = {}
+    for job, max_hours in config["max_age_hours"].items():
+        last = STATE / f"{job}.last-success"
+        since = STATE / f"{job}.since"
+        if last.is_file():
+            hours = (now - last.stat().st_mtime) / 3600
+            text = f"the job {job} has not succeeded for {hours:.0f} hours (limit {max_hours})."
+        else:
+            # Never succeeded: counted from the setup of the job.
+            start = since.stat().st_mtime if since.is_file() else now
+            hours = (now - start) / 3600
+            text = (
+                f"the job {job} has not succeeded in the {hours:.0f} hours since it was set"
+                f" up (limit {max_hours})."
+            )
+        if hours > max_hours:
+            problems[f"stale:{job}"] = text
+    use = disk_use(config["base_dir"])
+    if use > config["disk_alert_percent"]:
+        problems["disk"] = (
+            f"the filesystem of {config['base_dir']} is {use:.0f}% full"
+            f" (limit {config['disk_alert_percent']}%)."
+        )
+    for key, text in problems.items():
+        alerts.problem(key, text, now)
+    for key in sorted(alerts.sent):
+        if job_of(key) not in (None, *config["max_age_hours"]):
+            del alerts.sent[key]  # the job is no longer set up
+        elif key not in problems and key.startswith(("stale:", "disk", "check")):
+            alerts.resolved(key, "")
+    alerts.save()
+    for text in problems.values():
+        print(f"PROBLEM: {text}", file=sys.stderr)
+    return 1 if problems else 0
+
+
+def test(config: dict) -> int:
+    url = config.get("webhook", "")
+    if not url:
+        print("No webhook is set: alerts are only logged.", file=sys.stderr)
+        return 1
+    post(url, f"{config['source']}: test message of the backup pull alerts.")
+    print("Sent.")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    config = json.loads(CONFIG.read_text())
+    command, args = (argv[1] if len(argv) > 1 else ""), argv[2:]
+    if command == "succeeded" and len(args) == 2:
+        return succeeded(config, args[0], args[1])
+    if command == "failed" and len(args) == 1:
+        return failed(config, args[0])
+    if command == "check" and not args:
+        try:
+            return check(config)
+        except Exception as error:  # the check itself broke: report that too
+            alerts = Alerts(config)
+            alerts.problem(
+                "check", f"the hourly backup check failed: {error!r}", time.time()
+            )
+            alerts.save()
+            raise
+    if command == "test" and not args:
+        return test(config)
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

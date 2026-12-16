@@ -1,0 +1,12 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Schedule of the backup pull {{ backup_pull_job.name }}
+
+[Timer]
+OnCalendar={{ backup_pull_job.on_calendar }}
+RandomizedDelaySec={{ backup_pull_job.randomized_delay }}
+# A run missed while the host was off runs at the next boot.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
