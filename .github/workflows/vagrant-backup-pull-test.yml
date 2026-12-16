@@ -1,0 +1,103 @@
+name: "integration: backup pull (vagrant)"
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "install-backup-pull.yml"
+      - "roles/backup_pull/**"
+      - "tasks/**"
+      - "Vagrantfile"
+      - "requirements.txt"
+      - "requirements.yml"
+      - "testing/test-backup-pull.yml"
+      - "testing/vars-backup-pull.yml"
+      - "testing/backup-pull/**"
+      - "testing/vars.yml"
+      - "testing/vars-e2e.yml"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  vagrant-backup-pull:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        box: [ubuntu, debian13]
+    env:
+      VAGRANT_DIR: ~/.vagrant.d/boxes
+      TEST_PLAYBOOK: testing/test-backup-pull.yml
+
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@05e31511f85b41b11d1cf0ef85d0992719546e2c # v2.21.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Restore Vagrant box cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
+        with:
+          path: ${{ env.VAGRANT_DIR }}
+          key: ${{ runner.os }}-vagrant-${{ hashFiles('**/Vagrantfile') }}
+          restore-keys: |
+            ${{ runner.os }}-vagrant-
+
+      - name: Install Vagrant + VirtualBox (official HashiCorp APT repo for Vagrant)
+        run: |
+          set -euxo pipefail
+          sudo apt update
+          sudo apt -y install apt-transport-https ca-certificates curl wget gnupg software-properties-common
+
+          wget -O- https://apt.releases.hashicorp.com/gpg | gpg --dearmor | sudo tee /usr/share/keyrings/hashicorp-archive-keyring.gpg >/dev/null
+          codename="$(lsb_release -cs)"
+          sudo tee /etc/apt/sources.list.d/hashicorp.list >/dev/null <<EOF
+          deb [signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com $codename main
+          EOF
+          sudo apt-get update
+
+          sudo apt-get install -y virtualbox virtualbox-dkms vagrant python3-pip
+
+          # Patch until fix: https://github.com/hashicorp/vagrant/issues/13404#issuecomment-2490437792
+          git clone https://github.com/dheerapat/vagrant-vbguest.git
+          (cd vagrant-vbguest && gem build vagrant-vbguest.gemspec && vagrant plugin install vagrant-vbguest-0.32.1.gem)
+
+          vagrant plugin install vagrant-disksize
+
+      - name: Disable KVM to allow VirtualBox
+        run: |
+          set -euxo pipefail
+          sudo modprobe -r kvm_intel 2>/dev/null || true
+          sudo modprobe -r kvm_amd 2>/dev/null || true
+          sudo modprobe -r kvm 2>/dev/null || true
+          if lsmod | grep -q '^kvm'; then
+            echo "::warning::KVM modules still loaded; continuing and letting VirtualBox/Vagrant decide."
+          fi
+
+      - name: Install Python + Ansible deps
+        run: |
+          set -euxo pipefail
+          pip install -r requirements.txt
+          # --force: konstruktoid.hardening is pinned by git commit, and ansible-galaxy cannot
+          # compare a commit with an installed version.
+          ansible-galaxy install --force -r requirements.yml
+
+      # The test playbook checks the jobs, the sandbox and the alerts itself
+      # (testing/backup-pull/checks.yml).
+      - name: Run Vagrant integration test (${{ matrix.box }})
+        run: |
+          set -euxo pipefail
+          vagrant up ${{ matrix.box }}
+          vagrant ssh ${{ matrix.box }} -c 'systemctl list-timers --all --no-pager "backup-pull-*"'
+
+      - name: Clean up Vagrant session
+        if: always()
+        run: |
+          vagrant halt ${{ matrix.box }} || true
+          vagrant destroy -f ${{ matrix.box }} || true

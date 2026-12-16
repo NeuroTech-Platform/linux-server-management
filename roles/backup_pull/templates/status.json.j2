@@ -1,0 +1,8 @@
+{{ {
+  'source': backup_pull_alert_source,
+  'webhook': backup_pull_alert_webhook,
+  'base_dir': backup_pull_base_dir,
+  'disk_alert_percent': backup_pull_disk_alert_percent | int,
+  'max_age_hours': dict(backup_pull_jobs | map(attribute='name')
+                        | zip(backup_pull_jobs | map(attribute='max_age_hours', default=backup_pull_job_defaults.max_age_hours) | map('int'))),
+} | to_nice_json }}

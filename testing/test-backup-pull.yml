@@ -1,0 +1,34 @@
+---
+# Integration test of install-backup-pull.yml on a hardened host: two stub jobs
+# (vars-backup-pull.yml) and a stub webhook on the loopback (backup-pull/checks.yml).
+- name: Apply Baseline Hardening (Test)
+  hosts: all
+  any_errors_fatal: true
+  force_handlers: true
+  become: true
+  vars_files:
+    - vars.yml
+    - vars-e2e.yml
+  vars:
+    # Keep CI/Vagrant tests stable: avoid upgrades that can trigger initramfs/kernel work (disk/time) and require reboots.
+    system_upgrade: false
+
+  tasks:
+    - name: Apply CIS-based system hardening via konstruktoid.hardening
+      ansible.builtin.import_tasks: ../tasks/hardening.yml
+
+    # include_vars, unlike vars_files, keeps the variables for the next plays.
+    - name: Load the test jobs
+      ansible.builtin.include_vars: vars-backup-pull.yml
+
+- name: Install the backup pull jobs (Test)
+  ansible.builtin.import_playbook: ../install-backup-pull.yml
+
+- name: Check the backup pull jobs (Test)
+  hosts: all
+  any_errors_fatal: true
+  become: true
+
+  tasks:
+    - name: Run the checks
+      ansible.builtin.import_tasks: backup-pull/checks.yml

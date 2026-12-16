@@ -1,0 +1,16 @@
+# {{ ansible_managed }}
+# Hourly: the age of the last success of each job, and the use of the backup filesystem. It
+# sends its own alerts, so it has no OnFailure=; it fails while a problem lasts.
+[Unit]
+Description=Check the backup pull jobs and the backup filesystem
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={{ backup_pull_status }} check
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths={{ backup_pull_state_dir }}/status
+ProtectHome=yes
+PrivateTmp=yes

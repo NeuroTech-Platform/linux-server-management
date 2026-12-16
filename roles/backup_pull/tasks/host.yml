@@ -1,0 +1,105 @@
+---
+- name: Install Python for the scripts
+  ansible.builtin.package:
+    name: python3
+    state: present
+
+- name: Make a filesystem on the backup device, only if it has none
+  community.general.filesystem:
+    dev: "{{ backup_pull_device }}"
+    fstype: "{{ backup_pull_device_fstype }}"
+  when: backup_pull_device | length > 0
+
+- name: Mount the backup device on the base directory
+  ansible.posix.mount:
+    path: "{{ backup_pull_base_dir }}"
+    src: "{{ backup_pull_device }}"
+    fstype: "{{ backup_pull_device_fstype }}"
+    opts: defaults,nodev,nosuid,noexec
+    state: mounted
+  when: backup_pull_device | length > 0
+
+- name: Create the directories of the role
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ backup_pull_base_dir }}", mode: "0755" }
+    - { path: "{{ backup_pull_lib_dir }}", mode: "0755" }
+    - { path: "{{ backup_pull_bin_dir }}", mode: "0755" }
+    - { path: "{{ backup_pull_etc_dir }}", mode: "0755" }
+    - { path: "{{ backup_pull_state_dir }}", mode: "0755" }
+    - { path: "{{ backup_pull_state_dir }}/status", mode: "0700" }
+
+# Downloaded on the control machine and checked there, so the host needs no access to the
+# download sites, and a changed file never reaches it.
+- name: Create the download cache on the control machine
+  ansible.builtin.file:
+    path: "{{ backup_pull_cache }}"
+    state: directory
+    mode: "0700"
+  delegate_to: localhost
+  become: false
+  run_once: true
+  when: (backup_pull_tools | length > 0) or (backup_pull_jobs | selectattr('script_url', 'defined') | list | length > 0)
+
+- name: Download the tools on the control machine
+  ansible.builtin.get_url:
+    url: "{{ item.value.url | replace('{arch}', backup_pull_arch) }}"
+    dest: "{{ backup_pull_cache }}/{{ backup_pull_tool_sha256 }}"
+    checksum: "sha256:{{ backup_pull_tool_sha256 }}"
+    mode: "0600"
+  delegate_to: localhost
+  become: false
+  loop: "{{ backup_pull_tools | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  vars:
+    backup_pull_tool_sha256: "{{ item.value.sha256 if item.value.sha256 is string else item.value.sha256[backup_pull_arch] }}"
+
+- name: Install the tools
+  ansible.builtin.copy:
+    src: "{{ backup_pull_cache }}/{{ backup_pull_tool_sha256 }}"
+    dest: "{{ backup_pull_bin_dir }}/{{ item.key }}"
+    owner: root
+    group: root
+    mode: "0755"
+  loop: "{{ backup_pull_tools | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  vars:
+    backup_pull_tool_sha256: "{{ item.value.sha256 if item.value.sha256 is string else item.value.sha256[backup_pull_arch] }}"
+
+- name: Install the status script (alerts and hourly check)
+  ansible.builtin.copy:
+    src: backup-pull-status
+    dest: "{{ backup_pull_status }}"
+    owner: root
+    group: root
+    mode: "0755"
+
+# Holds the webhook URL, a secret: root only.
+- name: Write the configuration of the status script
+  ansible.builtin.template:
+    src: status.json.j2
+    dest: "{{ backup_pull_etc_dir }}/status.json"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+- name: Install the units of the status script
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - backup-pull-failed@.service
+    - backup-pull-check.service
+    - backup-pull-check.timer
+  notify: Reload systemd

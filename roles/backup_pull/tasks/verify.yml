@@ -1,0 +1,25 @@
+---
+# The check_command of a job, as its user, with its environment and credentials, without a
+# pull. For a Kubernetes job, it shows that the kubeconfig, the network path to the API server
+# and the RBAC of the account work.
+- name: "Run the check command of job {{ backup_pull_job.name }}"
+  ansible.builtin.command:
+    argv: >-
+      {{ ['runuser', '-u', 'backup-pull-' ~ backup_pull_job.name, '--', 'env',
+          'HOME=' ~ backup_pull_state_dir ~ '/' ~ backup_pull_job.name,
+          'PATH=' ~ backup_pull_bin_dir ~ ':/usr/bin:/bin']
+         + (['KUBECONFIG=' ~ backup_pull_etc_dir ~ '/' ~ backup_pull_job.name ~ '/kubeconfig']
+            if backup_pull_job.kubeconfig is defined else [])
+         + (backup_pull_job.environment | dict2items | map(attribute='key')
+            | zip(backup_pull_job.environment | dict2items | map(attribute='value'))
+            | map('join', '=') | list)
+         + ['/bin/sh', '-c', backup_pull_job.check_command] }}
+    chdir: "{{ backup_pull_state_dir }}/{{ backup_pull_job.name }}"
+    # The shell of the job expands its variables ($HOME is the job's), not the module.
+    expand_argument_vars: false
+  register: backup_pull_check_result
+  changed_when: false
+
+- name: "Show the output of the check command of job {{ backup_pull_job.name }}"
+  ansible.builtin.debug:
+    var: backup_pull_check_result.stdout_lines

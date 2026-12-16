@@ -1,0 +1,13 @@
+---
+# Fixed paths of the role.
+backup_pull_lib_dir: /usr/local/lib/backup-pull
+backup_pull_bin_dir: /usr/local/lib/backup-pull/bin
+backup_pull_etc_dir: /etc/backup-pull
+backup_pull_state_dir: /var/lib/backup-pull
+backup_pull_status: /usr/local/lib/backup-pull/backup-pull-status
+
+# Downloads on the control machine, by sha256, so a second run does not fetch them again.
+backup_pull_cache: "{{ lookup('ansible.builtin.env', 'HOME') }}/.cache/backup-pull"
+
+# Architecture names of the download URLs.
+backup_pull_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_facts.architecture] | default(ansible_facts.architecture) }}"

@@ -1,0 +1,15 @@
+# {{ ansible_managed }}
+# Started by OnFailure= of a backup pull unit; %i is the unit that failed.
+[Unit]
+Description=Report the failure of %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={{ backup_pull_status }} failed %i
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths={{ backup_pull_state_dir }}/status
+ProtectHome=yes
+PrivateTmp=yes

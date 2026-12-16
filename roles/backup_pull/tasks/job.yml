@@ -1,0 +1,153 @@
+---
+# One job: its user, directories, program, credentials and units. Included once per job, with
+# backup_pull_job (the job with the defaults).
+
+- name: "Create the group of job {{ backup_pull_job.name }}"
+  ansible.builtin.group:
+    name: "backup-pull-{{ backup_pull_job.name }}"
+    system: true
+
+# One user per job: a job cannot read the credentials of another job, nor change its files.
+- name: "Create the user of job {{ backup_pull_job.name }}"
+  ansible.builtin.user:
+    name: "backup-pull-{{ backup_pull_job.name }}"
+    group: "backup-pull-{{ backup_pull_job.name }}"
+    system: true
+    shell: /usr/sbin/nologin
+    home: "{{ backup_pull_state_dir }}/{{ backup_pull_job.name }}"
+    create_home: false
+    comment: "Backup pull job {{ backup_pull_job.name }}"
+
+- name: "Create the directories of job {{ backup_pull_job.name }}"
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    # Home of the job (kubectl cache), also its StateDirectory.
+    - path: "{{ backup_pull_state_dir }}/{{ backup_pull_job.name }}"
+      owner: "backup-pull-{{ backup_pull_job.name }}"
+      group: "backup-pull-{{ backup_pull_job.name }}"
+      mode: "0700"
+    # Credentials: the job reads them, cannot change them.
+    - path: "{{ backup_pull_etc_dir }}/{{ backup_pull_job.name }}"
+      owner: root
+      group: "backup-pull-{{ backup_pull_job.name }}"
+      mode: "0750"
+    # Program: the job cannot change its own code.
+    - path: "{{ backup_pull_lib_dir }}/{{ backup_pull_job.name }}"
+      owner: root
+      group: root
+      mode: "0755"
+    # Target: only the job and root can list it.
+    - path: "{{ backup_pull_base_dir }}/{{ backup_pull_job.name }}"
+      owner: "backup-pull-{{ backup_pull_job.name }}"
+      group: "backup-pull-{{ backup_pull_job.name }}"
+      mode: "0700"
+  loop_control:
+    label: "{{ item.path }}"
+
+# Until its first success, the hourly check counts the age of a job from this file.
+- name: "Record the setup time of job {{ backup_pull_job.name }}"
+  ansible.builtin.copy:
+    content: ""
+    dest: "{{ backup_pull_state_dir }}/status/{{ backup_pull_job.name }}.since"
+    owner: root
+    group: root
+    mode: "0600"
+    force: false
+
+- name: "Download on the control machine the script of job {{ backup_pull_job.name }}"
+  ansible.builtin.get_url:
+    url: "{{ backup_pull_job.script_url }}"
+    dest: "{{ backup_pull_cache }}/{{ backup_pull_job.script_sha256 }}"
+    checksum: "sha256:{{ backup_pull_job.script_sha256 }}"
+    mode: "0600"
+  delegate_to: localhost
+  become: false
+  when: backup_pull_job.script_url is defined
+
+- name: "Install the script of job {{ backup_pull_job.name }}"
+  ansible.builtin.copy:
+    src: "{{ (backup_pull_cache ~ '/' ~ backup_pull_job.script_sha256) if backup_pull_job.script_url is defined else backup_pull_job.script_src }}"
+    dest: "{{ backup_pull_lib_dir }}/{{ backup_pull_job.name }}/{{ (backup_pull_job.script_url | default(backup_pull_job.script_src)) | basename }}"
+    owner: root
+    group: root
+    mode: "0755"
+  when: backup_pull_job.command is not defined
+
+- name: "Write the kubeconfig of job {{ backup_pull_job.name }}"
+  ansible.builtin.template:
+    src: kubeconfig.j2
+    dest: "{{ backup_pull_etc_dir }}/{{ backup_pull_job.name }}/kubeconfig"
+    owner: root
+    group: "backup-pull-{{ backup_pull_job.name }}"
+    mode: "0640"
+  no_log: true
+  when: backup_pull_job.kubeconfig is defined
+
+- name: "Remove the kubeconfig when it has none, job {{ backup_pull_job.name }}"
+  ansible.builtin.file:
+    path: "{{ backup_pull_etc_dir }}/{{ backup_pull_job.name }}/kubeconfig"
+    state: absent
+  when: backup_pull_job.kubeconfig is not defined
+
+- name: "Write the credential files of job {{ backup_pull_job.name }}"
+  ansible.builtin.copy:
+    content: "{{ item.content }}"
+    dest: "{{ backup_pull_etc_dir }}/{{ backup_pull_job.name }}/{{ item.name }}"
+    owner: root
+    group: "backup-pull-{{ backup_pull_job.name }}"
+    mode: "0640"
+  loop: "{{ backup_pull_job.files | default([]) }}"
+  loop_control:
+    label: "{{ item.name }}"
+  no_log: true
+
+- name: "Install the units of job {{ backup_pull_job.name }}"
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "/etc/systemd/system/{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - { src: backup-pull-job.service.j2, dest: "backup-pull-{{ backup_pull_job.name }}.service" }
+    - { src: backup-pull-job.timer.j2, dest: "backup-pull-{{ backup_pull_job.name }}.timer" }
+  loop_control:
+    label: "{{ item.dest }}"
+  vars:
+    backup_pull_instance: false
+  register: backup_pull_job_units
+  notify: Reload systemd
+
+# A run by hand with one variable set, for example ACCEPT_LINEAGE:
+# systemctl start backup-pull-<job>@<value>.service
+- name: "Install the unit for runs with a variable of job {{ backup_pull_job.name }}"
+  ansible.builtin.template:
+    src: backup-pull-job.service.j2
+    dest: "/etc/systemd/system/backup-pull-{{ backup_pull_job.name }}@.service"
+    owner: root
+    group: root
+    mode: "0644"
+  vars:
+    backup_pull_instance: true
+  when: backup_pull_job.instance_variable is defined
+  notify: Reload systemd
+
+- name: "Remove the unit for runs with a variable when it has none, job {{ backup_pull_job.name }}"
+  ansible.builtin.file:
+    path: "/etc/systemd/system/backup-pull-{{ backup_pull_job.name }}@.service"
+    state: absent
+  when: backup_pull_job.instance_variable is not defined
+  notify: Reload systemd
+
+# A changed schedule applies when the timer starts again.
+- name: "Restart the changed timer of job {{ backup_pull_job.name }}"
+  ansible.builtin.systemd_service:
+    name: "backup-pull-{{ backup_pull_job.name }}.timer"
+    state: restarted
+    daemon_reload: true
+  when: backup_pull_job_units.results | selectattr('changed') | map(attribute='item.dest') | select('search', '[.]timer$') | list | length > 0

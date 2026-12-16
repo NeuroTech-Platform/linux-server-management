@@ -1,0 +1,106 @@
+---
+#
+# Backup Pull Playbook
+#
+# Installs scheduled jobs that pull backups from other systems onto this host, for example the
+# encrypted copy of the Elasticsearch snapshots of a Kubernetes cluster (docs/backup-pull.md).
+# Each job runs as its own system user, in a systemd sandbox, into its own directory, on a
+# timer. An hourly check reports a job without success for too long and a full backup disk;
+# failures and these problems go to a Teams channel.
+#
+# Requirements:
+#   - Target systems: Ubuntu 26.04+, Debian 13+, set up with setup-playbook.yml first
+#   - ansible-core 2.18+ and the collections of requirements.yml on the control machine
+#   - Internet access on the control machine: it downloads the scripts and tools of the jobs
+#     and checks their sha256 before it copies them to the host
+#   - With AIDE managed (the default): the base directory in aide_dir_exclusions
+#
+# Required Variables:
+#   - BACKUP_PULL_JOBS: the jobs (roles/backup_pull/README.md)
+#   - BACKUP_PULL_ALERT_WEBHOOK: webhook of a Teams Workflows channel; "" logs only
+#
+# Optional Variables:
+#   - BACKUP_PULL_TOOLS: executables the jobs run (kubectl, rclone), with their sha256
+#   - BACKUP_PULL_BASE_DIR: directory of the job targets (default: /srv/backup)
+#   - BACKUP_PULL_DEVICE: block device to mount on the base directory
+#   - BACKUP_PULL_DISK_ALERT_PERCENT: disk use that raises an alert (default: 85)
+#
+# Usage:
+#   ansible-playbook -i inventories/<env>/inventory -l <host> install-backup-pull.yml
+#   ansible-playbook -i inventories/<env>/inventory -l <host> install-backup-pull.yml --tags backup-pull
+#
+
+- name: Install the backup pull jobs
+  hosts: all
+  any_errors_fatal: true
+  become: true
+
+  pre_tasks:
+    - name: Validate required variables are defined
+      ansible.builtin.assert:
+        that:
+          - BACKUP_PULL_JOBS is defined
+          - BACKUP_PULL_JOBS | length > 0
+          - BACKUP_PULL_ALERT_WEBHOOK is defined
+        fail_msg: |
+          Missing required variables:
+          - BACKUP_PULL_JOBS: the jobs (roles/backup_pull/README.md)
+          - BACKUP_PULL_ALERT_WEBHOOK: webhook for the alerts, or "" to log only
+        success_msg: "All required variables validation passed"
+      tags: [validation, always]
+
+    - name: Check that systemd manages the host
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.service_mgr == "systemd"
+        fail_msg: The jobs run as systemd units; this host runs {{ ansible_facts.service_mgr }}.
+      tags: [validation, always]
+
+    - name: Warn that the alerts are only logged
+      ansible.builtin.debug:
+        msg: BACKUP_PULL_ALERT_WEBHOOK is empty; failed and stale jobs are only in the journal.
+      when: BACKUP_PULL_ALERT_WEBHOOK | length == 0
+      tags: [validation, always]
+
+  tasks:
+    - name: Install the jobs
+      ansible.builtin.include_role:
+        name: backup_pull
+        apply:
+          tags: [backup-pull]
+      vars:
+        backup_pull_jobs: "{{ BACKUP_PULL_JOBS }}"
+        backup_pull_tools: "{{ BACKUP_PULL_TOOLS | default({}) }}"
+        backup_pull_alert_webhook: "{{ BACKUP_PULL_ALERT_WEBHOOK }}"
+        backup_pull_base_dir: "{{ BACKUP_PULL_BASE_DIR | default('/srv/backup') }}"
+        backup_pull_device: "{{ BACKUP_PULL_DEVICE | default('') }}"
+        backup_pull_disk_alert_percent: "{{ BACKUP_PULL_DISK_ALERT_PERCENT | default(85) }}"
+      tags: [backup-pull]
+
+  post_tasks:
+    - name: List the timers of the jobs
+      ansible.builtin.command:
+        argv: [systemctl, list-timers, --all, --no-pager, "backup-pull-*"]
+      register: backup_pull_timers
+      changed_when: false
+      tags: [info, summary]
+
+    - name: Display the summary
+      ansible.builtin.debug:
+        msg:
+          - "===== BACKUP PULL SUMMARY ====="
+          - "Host: {{ inventory_hostname }}"
+          - "Jobs: {{ BACKUP_PULL_JOBS | map(attribute='name') | join(', ') }}"
+          - "{{ backup_pull_timers.stdout_lines }}"
+          - "=============================="
+      tags: [info, summary]
+
+    - name: Reminder about next steps
+      ansible.builtin.debug:
+        msg:
+          - "NEXT STEPS:"
+          - "1. First run by hand: sudo systemctl start backup-pull-<job>.service; journalctl -fu backup-pull-<job>"
+          - "2. Test the alerts: sudo /usr/local/lib/backup-pull/backup-pull-status test"
+          - "3. AIDE: this playbook added files after setup-playbook.yml built the AIDE database."
+          - "   Review the next report, then renew the baseline (docs/security.md)."
+      tags: [info, reminder]

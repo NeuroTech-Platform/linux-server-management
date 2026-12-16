@@ -1,0 +1,38 @@
+---
+- name: Check the configuration
+  ansible.builtin.import_tasks: assert.yml
+
+- name: Prepare the host
+  ansible.builtin.import_tasks: host.yml
+
+- name: Install each job
+  ansible.builtin.include_tasks: job.yml
+  loop: "{{ backup_pull_jobs }}"
+  loop_control:
+    loop_var: backup_pull_job_item
+    label: "{{ backup_pull_job_item.name }}"
+  vars:
+    backup_pull_job: "{{ backup_pull_job_defaults | combine(backup_pull_job_item) }}"
+
+- name: Remove the units of jobs no longer listed
+  ansible.builtin.import_tasks: cleanup.yml
+
+- name: Reload systemd before the timers start
+  ansible.builtin.meta: flush_handlers
+
+- name: Start the timers
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+  loop: "{{ ['backup-pull-check.timer'] + (['backup-pull-'] | product(backup_pull_jobs | map(attribute='name'), ['.timer']) | map('join') | list) }}"
+
+- name: Check each job with its credentials
+  ansible.builtin.include_tasks: verify.yml
+  loop: "{{ backup_pull_jobs | selectattr('check_command', 'defined') | list }}"
+  loop_control:
+    loop_var: backup_pull_job_item
+    label: "{{ backup_pull_job_item.name }}"
+  vars:
+    backup_pull_job: "{{ backup_pull_job_defaults | combine(backup_pull_job_item) }}"
+  when: backup_pull_run_checks | bool

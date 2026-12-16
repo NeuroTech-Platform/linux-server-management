@@ -1,0 +1,80 @@
+{#- An argument of ExecStart: quoted, with the specifiers (%) and variables ($) of systemd escaped. -#}
+{%- macro exec_arg(value) -%}
+"{{ value | string | replace('\\', '\\\\') | replace('"', '\\"') | replace('%', '%%') | replace('$', '$$') }}"
+{%- endmacro -%}
+{#- The value of a quoted Environment= assignment. -#}
+{%- macro env_value(value) -%}
+{{ value | string | replace('\\', '\\\\') | replace('"', '\\"') | replace('%', '%%') }}
+{%- endmacro -%}
+{%- set name = backup_pull_job.name -%}
+{%- set user = 'backup-pull-' ~ name -%}
+{%- set target = backup_pull_base_dir ~ '/' ~ name -%}
+{%- set args = backup_pull_job.args | default(['{target}']) -%}
+# {{ ansible_managed }}
+# Backup pull job {{ name }} (roles/backup_pull, docs/backup-pull.md).
+[Unit]
+Description=Backup pull {{ name }}{{ (' with ' ~ backup_pull_job.instance_variable ~ '=%i') if backup_pull_instance else '' }}
+Wants=network-online.target
+After=network-online.target
+OnFailure=backup-pull-failed@%n.service
+
+[Service]
+Type=oneshot
+User={{ user }}
+Group={{ user }}
+Environment="HOME={{ backup_pull_state_dir }}/{{ name }}"
+Environment="PATH={{ backup_pull_bin_dir }}:/usr/bin:/bin"
+{% if backup_pull_job.kubeconfig is defined %}
+Environment="KUBECONFIG={{ backup_pull_etc_dir }}/{{ name }}/kubeconfig"
+{% endif %}
+{% for key, value in backup_pull_job.environment | dictsort %}
+Environment="{{ key }}={{ env_value(value) }}"
+{% endfor %}
+{% if backup_pull_instance %}
+Environment="{{ backup_pull_job.instance_variable }}=%i"
+{% endif %}
+StateDirectory=backup-pull/{{ name }}
+StateDirectoryMode=0700
+WorkingDirectory={{ backup_pull_state_dir }}/{{ name }}
+{% if backup_pull_job.command is defined %}
+ExecStart={{ backup_pull_bin_dir }}/{{ backup_pull_job.command }}{% for arg in args %} {{ exec_arg(arg | replace('{target}', target)) }}{% endfor %}
+
+{% else %}
+ExecStart={{ backup_pull_job.interpreter }} {{ exec_arg(backup_pull_lib_dir ~ '/' ~ name ~ '/' ~ ((backup_pull_job.script_url | default(backup_pull_job.script_src)) | basename)) }}{% for arg in args %} {{ exec_arg(arg | replace('{target}', target)) }}{% endfor %}
+
+{% endif %}
+# As root ("+"): records the success and resolves the alerts of the job.
+ExecStartPost=+{{ backup_pull_status }} succeeded {{ name }} %n
+TimeoutStartSec={{ backup_pull_job.timeout }}
+# SIGTERM goes to the main process, which can clean up (the ECK script scales its export pod
+# back to 0); the rest of the group is killed at the end of TimeoutStopSec.
+KillMode=mixed
+TimeoutStopSec=3min
+
+# Sandbox: the job writes only its target and its state directory, has no capabilities, and
+# sees no home directory, device or other process.
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths={{ target }}
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+AmbientCapabilities=
+# No MemoryDenyWriteExecute: Python scripts may load native libraries through ctypes.
