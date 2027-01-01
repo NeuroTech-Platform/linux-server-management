@@ -29,6 +29,6 @@ collections:
 
 roles:
   - name: konstruktoid.docker_rootless
-    version: 'v1.23.0'
+    version: 'v2.11.0'
     src: https://github.com/konstruktoid/ansible-role-docker-rootless.git
     scm: git
