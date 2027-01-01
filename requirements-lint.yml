@@ -23,7 +23,7 @@ collections:
     source: https://github.com/ansible-collections/community.general.git
     type: git
   - name: konstruktoid.hardening
-    version: 62e6dccf2c180e218523a7806048c7d0c43c1014  # v0.6.1
+    version: 5fe9e742ded81145b33b9f6dd40bf7166236e48d  # v0.7.0
     source: https://github.com/konstruktoid/ansible-collection-hardening.git
     type: git
 
